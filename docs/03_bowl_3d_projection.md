@@ -1,47 +1,81 @@
-# 4. 3D Bowl Projection Architecture (Evolution from 2D BEV)
+# 3. 3D Bowl Projection Architecture & Surface Geometry
 
-Transitioning an Automotive Surround-View Monitor (SVM) from a 2D plane to a 3D Bowl structure is a critical engineering leap meant to solve both geometrical distortion and runtime mapping efficiency. This document breaks down the mathematical limitations of 2D BEV, the logic behind designing a 3D Bowl topology, and how it handles real-world physical anomalies.
-
----
-
-## 4.1 The Limits of 2D Bird's-Eye View (BEV)
-In the traditional 2D Bird's-Eye View (e.g., `pipeline/bev_2d`), the fundamental mathematical assumption of the engine is that **the entire world exists on a perfectly flat plane ($Z=0$)**.
-
-When the system calculates which pixel to extract from the fisheye cameras, it evaluates $X$ and $Y$ metrics on the road and forces $Z=0$ into the Extrinsic Matrix.
-**The Problem:** Because everything is assumed flat, standing objects (like light poles, adjacent cars, or curbs) are mathematically treated as "incredibly long smudges painted flat along the street." When the vehicle approaches them, they undergo extreme radial stretching and deformation, degrading spatial awareness for the driver.
+Transitioning from a flat 2D BEV ($Z = 0$) to a curved **3D Bowl** addresses the primary geometric limitation of planar surround-view systems: severe radial stretching of elevated objects (curbs, poles, adjacent vehicles). This document specifies the exact analytical surface shared between [`svm/geometry.py`](../svm/geometry.py), [`pipeline/bowl_3d/build_bowl.py`](../pipeline/bowl_3d/build_bowl.py), and [`pipeline/bowl_3d/stitching_bowl.py`](../pipeline/bowl_3d/stitching_bowl.py).
 
 ---
 
-## 4.2 The 3D Bowl Concept
-A modern "3D SVM" solves this by extruding the ground mesh into a shape resembling a bowl:
-1. **The Ground/Pads Area (Flat Center):** The central area of the mesh directly beneath the car remains a flat projection ($Z=0$). This strict requirement preserves the exact shapes of road lane markings and ground padding without distortion.
-2. **The Walls (Curved Periphery):** Beyond a safe margin of the vehicle, the Z-coordinates of the mesh smoothly curve upward in a parabolic or spherical trajectory $Z = C \cdot (R - Margin)^2$. By projecting distant textures onto an elevated physical wall, standing objects retain their height naturally and the stretching symptom disappears.
+## 3.1 Why Flat 2D BEV Stretches Elevated Objects
+
+Consider a camera at height $h_{\text{cam}}$ viewing a vertical object of height $h_{\text{obj}}$ at horizontal distance $s$ from the camera. The ray from $(0, h_{\text{cam}})$ through the object top $(s, h_{\text{obj}})$ intersects the assumed ground plane $Z = 0$ at:
+
+$$
+s_{\text{proj}} = s \cdot \frac{h_{\text{cam}}}{h_{\text{cam}} - h_{\text{obj}}}
+\quad\Longrightarrow\quad
+\Delta s = s_{\text{proj}} - s = s \cdot \frac{h_{\text{obj}}}{h_{\text{cam}} - h_{\text{obj}}}
+$$
+
+Notice that $\Delta s \to \infty$ as $h_{\text{obj}} \to h_{\text{cam}}$! In a real surround-view camera mounted at $h_{\text{cam}} \approx 1.25\text{ m}$, even a $0.5\text{ m}$ obstacle at $s = 2.5\text{ m}$ stretches outward by **$1.64\text{ m}$** on a flat $Z = 0$ plane.
+
+Raising the periphery onto a curved wall intersects that ray much closer to the object's true horizontal location—reducing radial displacement by **54.9%** at $h_{\text{obj}} = 0.5\text{ m}$ with our default parabolic profile (see [06_experiments_and_ablations.md](06_experiments_and_ablations.md)).
 
 ---
 
-## 4.3 Engineering Challenges & Mathematical Solutions
+## 3.2 $C^1$ Rounded-Rectangle Bowl Surface
 
-In our codebase (`pipeline/bowl_3d/build_bowl.py`), we implement specific logic to overcome infamous industry rendering artifacts.
+A common bug in open-source SVM demos is generating the 3D mesh with a *circular* flat floor while generating the texture LUTs with a *rounded-rectangle* flat floor (creating huge height mismatches near the front/rear walls). In this repository, **both** `build_bowl.py` and `stitching_bowl.py` call the exact same function `svm.geometry.bowl_z(x, y)`.
 
-### 1. Parallax Ghosting (The Rounded-Rectangle Solution)
-**Symptom:** Ghosting or "Double Vision" appears on the ground mapping.
-**Cause:** If the "Flat Area" is a perfect circle with radius $R$, it may accidentally begin curling upwards "underneath" the corners of the long rectangular car box. Real-world physics insists those spots are $Z=0$, but the SVM mapping attempts to map them at $Z>0$. Because of the multiple camera perspectives, the math produces conflicting intersections.
-**Solution:** We construct a **Rounded-Rectangle Footprint**. The flat Z=0 zone perfectly matches the bounding box of the vehicle, meaning all ground textures directly around the four sides of the car's body will never suffer Parallax Ghosting.
+Using the Minkowski-sum distance to an inner rectangle of half-length $a$ (`BOWL_FLAT_RECT_X`) and half-width $b$ (`BOWL_FLAT_RECT_Y`):
 
-### 2. The "Spider Leg / Crown" Artifact (Polar Culling)
-**Symptom:** The 3D bowl mesh forms 4 massive pointing "spikes" stretching upwards into the distance in its corners.
-**Cause:** A traditional loop samples a Cartesian image grid (e.g., 10x10 meters square block). The corners of a square are radially further away than the edges (Pythagorean Theorem). An exponential curve formula applied to these distant corners means they shoot rapidly into the sky, creating "spikes".
-**Solution:** We enforce a strict **Radial Limits Cutoff**. Our 3D Mesh abandons Cartesian grid definitions in favor of pure Polar generation (`NUM_RINGS`, `NUM_SLICES`). The outer mesh clips perfectly to a smooth, uniform radius before the corner spikes can form.
+$$
+d_x = \max(|x| - a, 0), \qquad d_y = \max(|y| - b, 0), \qquad r(x, y) = \sqrt{d_x^2 + d_y^2}
+$$
+
+With flat radial margin $m$ (`BOWL_FLAT_MARGIN`) and parabolic steepness $c$ (`BOWL_STEEPNESS`):
+
+$$
+Z(x, y) = \begin{cases}
+0, & r(x, y) \le m \\
+c\,(r(x, y) - m)^2, & r(x, y) > m
+\end{cases}
+$$
+
+### Continuity Property ($C^1$)
+At the transition curve $r = m$, both $Z = 0$ and the radial derivative $\frac{\partial Z}{\partial r} = 2c(r - m) = 0$ vanish continuously. Thus there is **no normal crease** or shading seam where the flat ground plane transitions into the curved wall.
+
+### Analytical Gradient & Unit Surface Normals
+Rather than approximating normals via finite differences or noisy face averaging, `svm.geometry.bowl_gradient` and `bowl_normals` evaluate exact partial derivatives:
+
+$$
+\frac{\partial Z}{\partial r} = \begin{cases}
+2c(r - m), & r > m \\
+0, & r \le m
+\end{cases}
+$$
+
+$$
+\frac{\partial Z}{\partial x} = \frac{\partial Z}{\partial r}\frac{d_x}{r}\operatorname{sgn}(x), \qquad
+\frac{\partial Z}{\partial y} = \frac{\partial Z}{\partial r}\frac{d_y}{r}\operatorname{sgn}(y)
+$$
+
+$$
+\mathbf{n}(x, y) = \frac{(-\partial Z/\partial x,\ -\partial Z/\partial y,\ 1)^T}{\sqrt{(\partial Z/\partial x)^2 + (\partial Z/\partial y)^2 + 1}}
+$$
+
+Verified against central finite differences to $< 10^{-5}$ in [`tests/test_geometry.py`](../tests/test_geometry.py).
 
 ---
 
-## 4.4 The Hardware Runtime Simulator (LUT based rendering)
-When shifting to 3D, many assume the pipeline works like a Video Game: rendering a 3D car and running environmental Ray-Casting. **This is too slow for real-time car hardware (ECUs).**
+## 3.3 Polar Tessellation & Outward Winding
 
-Our `/pipeline/bowl_3d/` codebase perfectly mimics production Automotive systems:
-1. **Offline Physics Calculation (`stitching_bowl.py`):** 
-   - A rigorous physics engine processes the complex 3D Bowl topology. It calculates the exact physical $Z$-height of the curved walls and calculates its Extrinsic/Intrinsic UV intersection against the 4 fisheye cameras.
-2. **Look-Up Table (LUT) Caching:**
-   - Instead of processing 3D coordinates on the dashboard, we save the resulting Alpha Blend matrices and X,Y pixel mappings into binary memory arrays (`lut_bowl_*.npz`).
-3. **Simulated Dashboard Injection (`render_bowl.py`):**
-   - The real-time car processor loop completely ignores 3D physics. It aggressively loads the memory LUTs and instantly re-maps thousands of raw video feeds into the 3D projection, guaranteeing flawless visual accuracy while operating flawlessly at > 15+ FPS inside single-threaded Python.
+- **Avoiding Corner Spikes ("Crown Artifact"):** Sampling a square Cartesian grid causes the diagonal corners ($\sqrt{2}$ further out) to shoot sharply upward under quadratic growth. `build_bowl_mesh` generates concentric polar rings up to `BOWL_MAX_RADIUS`, producing a smooth circular rim.
+- **Consistent CCW Winding:** Every triangle (both the center fan and concentric quad splits) satisfies $(\mathbf{v}_1 - \mathbf{v}_0) \times (\mathbf{v}_2 - \mathbf{v}_0) \cdot \mathbf{n}_{\text{avg}} > 0$, enforced by unit tests so back-face culling and OpenGL normal lighting behave predictably.
+
+---
+
+## 3.4 Limitations & Future Work (UV Parameterization)
+
+Because the current texture/LUT grid is parameterized over top-down $(X, Y)$ coordinates, very steep or nearly vertical walls compress many vertical meters into fewer texels. Extending the architecture to either:
+1. **Polar arc-length UV parameterization** $(\theta, s(r))$, or
+2. **Per-vertex projection attributes** interpolated in the GLSL fragment shader
+
+would support taller multi-meter bowl walls with uniform wall texel density and is a natural next research exercise on top of `svm.geometry`.
