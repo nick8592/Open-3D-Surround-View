@@ -33,14 +33,19 @@ from pipeline.calibration.calibrate_intrinsic import calibrate_intrinsic
 from pipeline.calibration.evaluate_extrinsic import evaluate_extrinsic
 from pipeline.calibration.evaluate_intrinsic import evaluate_intrinsic
 from svm.calibration import (
+    camera_position_world,
     compute_reprojection_error,
     project_fisheye_equidistant_numpy,
     solve_camera_pose,
 )
-from svm.geometry import bowl_z, get_pad_3d_points, make_bev_grid
+from svm.geometry import bowl_z, get_pad_3d_points, make_bev_grid, ray_surface_intersection
 from svm.io import save_json
 from svm.metrics import (
+    blend_evaluation_region,
     compute_overlap_metrics,
+    error_field_gradient,
+    ghost_fraction,
+    masked_mae,
     compute_seam_discontinuity,
     rotation_geodesic_error_deg,
     translation_error_m,
@@ -68,6 +73,47 @@ OVERLAP_PAIRS = (
     ("Cam_Back", "Cam_Left"),
     ("Cam_Back", "Cam_Right"),
 )
+
+
+def _mean_std_ci(values) -> dict:
+    """Mean, sample std and normal-approximation 95% CI of the mean."""
+    v = np.asarray(values, dtype=np.float64)
+    n = int(v.size)
+    if n == 0:
+        return {"mean": None, "std": None, "ci95": None, "n": 0}
+    std = float(v.std(ddof=1)) if n > 1 else 0.0
+    half = 1.96 * std / np.sqrt(n) if n > 1 else 0.0
+    return {"mean": float(v.mean()), "std": std, "ci95": [float(v.mean() - half), float(v.mean() + half)], "n": n}
+
+
+def _paired_test(baseline, treatment) -> dict:
+    """Paired difference (treatment - baseline) with 95% CI and Wilcoxon signed-rank p-value."""
+    from scipy.stats import wilcoxon
+
+    a = np.asarray(baseline, dtype=np.float64)
+    b = np.asarray(treatment, dtype=np.float64)
+    diff = b - a
+    out = {"mean_diff": _mean_std_ci(diff), "wilcoxon_p": None}
+    # Skip the test when differences are numerical noise (e.g. sigma = 0)
+    if diff.size >= 6 and float(np.max(np.abs(diff))) > 1e-3:  # < 1 um or 0.001 deg
+        out["wilcoxon_p"] = float(wilcoxon(b, a).pvalue)
+    return out
+
+
+def _environment() -> dict:
+    import platform
+
+    import scipy
+
+    return {
+        "python": platform.python_version(),
+        "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
+        "numpy": np.__version__,
+        "opencv": cv2.__version__,
+        "scipy": scipy.__version__,
+        "matplotlib": matplotlib.__version__,
+        "seeds": {"exp1_dataset": 42, "exp1b_noise": 123},
+    }
 
 
 def _setup_matplotlib() -> None:
@@ -134,6 +180,12 @@ def experiment_1_end_to_end_synthetic_calibration() -> dict:
             "image_size": gt["image_size"],
             "intrinsic_views_used": intr["num_images_used"],
             "intrinsic_rms_px": intr["rms_px"],
+            "intrinsic_stage_selected": intr.get("stage_selected"),
+            "intrinsic_rms_stage1_px": intr.get("rms_stage1_px"),
+            "note": (
+                "Noise-free synthetic data rendered with the same equidistant model the solver "
+                "fits: this checks pipeline self-consistency, not real-lens accuracy."
+            ),
             "fx_err_pct": fx_err_pct,
             "fy_err_pct": fy_err_pct,
             "plumbline_mean_px": intr_eval.get("mean_px"),
@@ -156,6 +208,7 @@ def experiment_1b_noise_ablation() -> dict:
     summary = {"noise_levels_px": noise_levels, "sqpnp": {}, "refined": {}}
     sq_trans, sq_rot, sq_rep = [], [], []
     rf_trans, rf_rot, rf_rep = [], [], []
+    stats_per_level = []
 
     for sigma in noise_levels:
         t_sq, r_sq, e_sq = [], [], []
@@ -193,13 +246,30 @@ def experiment_1b_noise_ablation() -> dict:
         rf_trans.append(float(np.mean(t_rf)))
         rf_rot.append(float(np.mean(r_rf)))
         rf_rep.append(float(np.mean(e_rf)))
+        stats_per_level.append(
+            {
+                "sigma_px": sigma,
+                "n": len(t_sq),
+                "trans_mm": {"sqpnp": _mean_std_ci(t_sq), "refined": _mean_std_ci(t_rf),
+                             "paired": _paired_test(t_sq, t_rf)},
+                "rot_deg": {"sqpnp": _mean_std_ci(r_sq), "refined": _mean_std_ci(r_rf),
+                            "paired": _paired_test(r_sq, r_rf)},
+            }
+        )
         print(
             f"  sigma={sigma:.2f}px | SQPNP: {sq_trans[-1]:.2f}mm / {sq_rot[-1]:.3f}° / {sq_rep[-1]:.3f}px"
             f" | Refined: {rf_trans[-1]:.2f}mm / {rf_rot[-1]:.3f}° / {rf_rep[-1]:.3f}px"
+            f" | trans p={stats_per_level[-1]['trans_mm']['paired']['wilcoxon_p']}"
         )
 
     summary["sqpnp"] = {"trans_mm": sq_trans, "rot_deg": sq_rot, "reproj_px": sq_rep}
     summary["refined"] = {"trans_mm": rf_trans, "rot_deg": rf_rot, "reproj_px": rf_rep}
+    summary["stats_per_level"] = stats_per_level
+    summary["note"] = (
+        "Reprojection error is the quantity the TRF refinement minimises, so its decrease "
+        "is expected by construction; translation/rotation errors vs. ground truth are the "
+        "informative comparison. Each trial-camera pair is one paired sample."
+    )
     summary["trials_per_camera_per_level"] = n_trials
 
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
@@ -311,7 +381,7 @@ def _compose_weighted(warped: dict, norm_weights: dict) -> np.ndarray:
     acc = np.zeros((h, w, 3), dtype=np.float32)
     for cam, wt in norm_weights.items():
         acc += warped[cam].astype(np.float32) * wt[..., np.newaxis]
-    return np.clip(acc, 0.0, 255.0).astype(np.uint8)
+    return np.clip(np.rint(acc), 0.0, 255.0).astype(np.uint8)
 
 
 def experiment_2_gain_compensation() -> dict:
@@ -390,82 +460,136 @@ def experiment_2_gain_compensation() -> dict:
 
 
 def experiment_3_blending_comparison() -> dict:
-    """Compare hard_seam, radial, seam_feather, and multiband Laplacian blending."""
-    print("[Exp 3/4] Blending strategy ablation (with obstacles + mild exposure drift)...")
+    """Blending trade-off on a FIXED evaluation region: seam visibility vs. ghosting.
+
+    Two controlled scenes are rendered from the same rig:
+      * photometric scene: ground only, per-camera exposure drift. The reference
+        is the same ground rendered with unit exposure (all views agree there).
+        Seam visibility = gradient of the photometric ERROR field (content
+        cancels, so blur is not rewarded); fidelity = MAE vs. reference.
+      * geometric scene: 1.5 m bollards + parked boxes, no exposure drift.
+        Ghosting = fraction of view-disagreement pixels whose output colour
+        matches none of the contributing views.
+    All metrics use one region (pixels seen by >= 2 cameras, eroded 2 px) that is
+    identical for every method.
+    """
+    print("[Exp 3/4] Blending trade-off (fixed region: seam visibility vs. ghosting)...")
     exposures = {"Cam_Front": 1.00, "Cam_Left": 1.22, "Cam_Back": 0.85, "Cam_Right": 1.12}
-    K, D, extrinsics, raw_luts, warped, valid_masks, X, Y = _render_synthetic_warps(
-        exposure_scales=exposures, include_obstacles=True
+    K, D, extrinsics, raw_luts, warped_pho, valid_masks, X, Y = _render_synthetic_warps(
+        exposure_scales=exposures, include_obstacles=False
     )
+    _, _, _, _, warped_ref, _, _, _ = _render_synthetic_warps(include_obstacles=False)
+    _, _, _, _, warped_geo, _, _, _ = _render_synthetic_warps(include_obstacles=True)
+
     raw_w = {c: d["weight"] for c, d in raw_luts.items()}
     pts_flat = np.stack((X, Y, np.zeros_like(X)), axis=-1)
+    region = blend_evaluation_region(valid_masks, erode_px=2)
 
-    hard_w = hard_seam_weights(raw_w, cameras=config.CAMERA_NAMES)
     rad_w = {c: d["weight"] for c, d in normalize_lut_weights(raw_luts).items()}
+    reference = _compose_weighted(warped_ref, rad_w)
+    hard_w = hard_seam_weights(raw_w, cameras=config.CAMERA_NAMES)
 
-    # Build angular seam-feather weights
-    sf_raw = {}
-    for cam in config.CAMERA_NAMES:
-        rvec, tvec = extrinsics[cam]
-        sf_raw[cam] = build_camera_lut(
-            pts_flat, K, D, rvec, tvec, 960, 720, cam_name=cam, blend_mode="seam_feather", seam_feather_deg=12.0
-        )
-    sf_w = {c: d["weight"] for c, d in normalize_lut_weights(sf_raw).items()}
+    def _seam_feather_weights(seam_angle_deg: float) -> dict:
+        sf_raw = {}
+        for cam in config.CAMERA_NAMES:
+            rvec, tvec = extrinsics[cam]
+            sf_raw[cam] = build_camera_lut(
+                pts_flat, K, D, rvec, tvec, 960, 720, cam_name=cam,
+                blend_mode="seam_feather", seam_feather_deg=12.0, seam_angle_deg=seam_angle_deg,
+            )
+        return {c: d["weight"] for c, d in normalize_lut_weights(sf_raw).items()}
 
-    outputs = {
-        "hard_seam": (_compose_weighted(warped, hard_w), hard_w),
-        "radial": (_compose_weighted(warped, rad_w), rad_w),
-        "seam_feather": (_compose_weighted(warped, sf_w), sf_w),
-        "multiband": (
-            blend_multiband(warped, raw_w, cameras=config.CAMERA_NAMES, levels=5, valid_masks=valid_masks),
-            hard_w,
+    sf45_w = _seam_feather_weights(45.0)
+    sfcar_w = _seam_feather_weights(config.SEAM_ANGLE_DEG)
+
+    methods = {
+        "hard_seam": lambda w: _compose_weighted(w, hard_w),
+        "radial": lambda w: _compose_weighted(w, rad_w),
+        "seam_feather_45deg": lambda w: _compose_weighted(w, sf45_w),
+        "seam_feather_car_corner": lambda w: _compose_weighted(w, sfcar_w),
+        "multiband": lambda w: blend_multiband(
+            w, raw_w, cameras=config.CAMERA_NAMES, levels=5, valid_masks=valid_masks
         ),
     }
 
     metrics = {}
-    for name, (img, wt_map) in outputs.items():
-        sd = compute_seam_discontinuity(img, wt_map, cameras=config.CAMERA_NAMES, band_px=4)
-        metrics[name] = sd
+    outputs = {}
+    for name, fn in methods.items():
+        out_pho = fn(warped_pho)
+        out_geo = fn(warped_geo)
+        outputs[name] = (out_pho, out_geo)
+        seam = error_field_gradient(out_pho, reference, region, sigma_px=3.0)
+        ghost = ghost_fraction(out_geo, warped_geo, valid_masks, region, disagree_tau=30.0)
+        metrics[name] = {
+            "error_grad_mean": seam["mean"],
+            "error_grad_p99": seam["p99"],
+            "photometric_mae_vs_ref": masked_mae(out_pho, reference, region),
+            "ghost_fraction": ghost["ghost_fraction"],
+            "disagree_pixels": ghost["disagree_pixels"],
+            "region_pixels": int(np.count_nonzero(region)),
+        }
         print(
-            f"  {name:14s}: seam_grad={sd['seam_grad_mean']:.2f}  "
-            f"interior_grad={sd['interior_grad_mean']:.2f}  "
-            f"ratio={sd['seam_to_interior_ratio']:.3f}x"
+            f"  {name:24s}: errGrad mean={seam['mean']:.3f} p99={seam['p99']:.3f}  "
+            f"MAE={metrics[name]['photometric_mae_vs_ref']:.2f}  "
+            f"ghost={ghost['ghost_fraction']:.3f} ({ghost['ghost_pixels']}/{ghost['disagree_pixels']})"
         )
 
-    fig, axes = plt.subplots(2, 4, figsize=(15.0, 7.6))
-    for col, (name, title) in enumerate(
-        (
-            ("hard_seam", "Hard Seam\n(Voronoi Argmax)"),
-            ("radial", "Radial Blend\n(1 − r²)"),
-            ("seam_feather", "Seam Feather\n(±12° Smoothstep)"),
-            ("multiband", "Multi-Band\n(5-Level Laplacian)"),
-        )
-    ):
-        img = cv2.cvtColor(outputs[name][0], cv2.COLOR_BGR2RGB)
-        ratio = metrics[name]["seam_to_interior_ratio"]
-        axes[0, col].imshow(img)
-        axes[0, col].set_title(f"{title}\nSeam/Interior Grad = {ratio:.2f}×")
+    titles = {
+        "hard_seam": "Hard Seam",
+        "radial": "Radial (1 − r²)",
+        "seam_feather_45deg": "Seam Feather\n45° (v0.2)",
+        "seam_feather_car_corner": f"Seam Feather\n{config.SEAM_ANGLE_DEG:.1f}° (car corners)",
+        "multiband": "Multi-Band\n(5 levels)",
+    }
+    fig, axes = plt.subplots(2, len(methods), figsize=(3.2 * len(methods), 7.0))
+    for col, name in enumerate(methods):
+        m = metrics[name]
+        axes[0, col].imshow(cv2.cvtColor(outputs[name][0], cv2.COLOR_BGR2RGB))
+        axes[0, col].set_title(f"{titles[name]}\nerr-grad p99={m['error_grad_p99']:.2f}", fontsize=9)
         axes[0, col].axis("off")
-
-        # Zoom onto Front-Left corner containing raised 1.5m bollard & seam!
-        crop = img[0:230, 0:230]
-        axes[1, col].imshow(crop)
-        axes[1, col].set_title("Front-Left Corner Zoom (Bollard)")
+        axes[1, col].imshow(cv2.cvtColor(outputs[name][1][0:230, 0:230], cv2.COLOR_BGR2RGB))
+        axes[1, col].set_title(f"Front-left bollard\nghost={m['ghost_fraction']:.2f}", fontsize=9)
         axes[1, col].axis("off")
-
     fig.suptitle(
-        "Blending Strategy Comparison (Mild Exposure Drift + 1.5 m Vertical Corner Bollards)",
-        y=0.99,
-        fontsize=12,
-        fontweight="bold",
+        "Blending trade-off on a fixed region — top: exposure drift (seam visibility), "
+        "bottom: 3D obstacles (ghosting)",
+        y=0.99, fontsize=11, fontweight="bold",
     )
     plt.savefig(os.path.join(OUT_IMG_DIR, "blending_comparison.png"))
     plt.close(fig)
-    return metrics
+
+    fig, ax = plt.subplots(figsize=(5.6, 4.2))
+    for name in methods:
+        m = metrics[name]
+        ax.scatter(m["error_grad_p99"], m["ghost_fraction"], s=60)
+        ax.annotate(titles[name].replace("\n", " "), (m["error_grad_p99"], m["ghost_fraction"]),
+                    textcoords="offset points", xytext=(5, 4), fontsize=8)
+    ax.set_xlabel("Seam visibility: p99 |∇(G∗E)| (intensity/255 per px) ↓")
+    ax.set_ylabel("Ghost fraction among disagreeing pixels ↓")
+    ax.set_title("No method wins both axes")
+    plt.savefig(os.path.join(OUT_IMG_DIR, "blending_tradeoff.png"))
+    plt.close(fig)
+
+    return {
+        "exposures": exposures,
+        "region": "pixels valid in >= 2 cameras, eroded 2 px (identical for all methods)",
+        "seam_metric": "error-field gradient, Gaussian sigma = 3 px, vs. unit-exposure reference",
+        "ghost_metric": "disagree_tau = 30/255; ghost if output differs from every valid view by > 15",
+        "methods": metrics,
+    }
 
 
 def experiment_4_bev_vs_bowl_parallax() -> dict:
-    """Compare 2D BEV vs. 3D Bowl surface and quantify ground-plane parallax."""
-    print("[Exp 4/4] 2D BEV vs. 3D Bowl parallax analysis...")
+    """Ray-traced parallax of vertical poles on the flat BEV plane vs. the CONFIGURED bowl.
+
+    For a pole of height h standing at distance d from the vehicle centre on a
+    camera's outward axis, the pole top P is rendered where the camera ray
+    through P meets the projection surface. We report the horizontal
+    signed radial displacement for z = 0 and for ``config``'s bowl_z,
+    using exact ray-surface intersection. Poles whose rays land inside the flat
+    floor get identical results on both surfaces by construction.
+    """
+    print("[Exp 4/4] 2D BEV vs. configured 3D bowl parallax (ray-traced)...")
     img_w, img_h, tex_size = 960, 720, 600
     K, D, extrinsics = default_surround_rig(img_w=img_w, img_h=img_h)
     cyls, boxes = default_parking_obstacles()
@@ -477,101 +601,111 @@ def experiment_4_bev_vs_bowl_parallax() -> dict:
         for cam in config.CAMERA_NAMES
     }
 
-    X, Y = make_bev_grid(tex_size, tex_size, config.X_RANGE, config.Y_RANGE)
-    Z_flat = np.zeros_like(X)
-    Z_bowl = bowl_z(
-        X, Y, config.BOWL_FLAT_RECT_X, config.BOWL_FLAT_RECT_Y, config.BOWL_FLAT_MARGIN, config.BOWL_STEEPNESS
-    )
+    def _bowl(x, y):
+        return bowl_z(x, y, config.BOWL_FLAT_RECT_X, config.BOWL_FLAT_RECT_Y,
+                      config.BOWL_FLAT_MARGIN, config.BOWL_STEEPNESS)
 
-    def _stitch_surface(Z_arr: np.ndarray) -> np.ndarray:
-        pts = np.stack((X, Y, Z_arr), axis=-1)
-        luts = {}
-        warped = {}
+    def _flat(x, y):
+        return np.zeros_like(np.asarray(x, dtype=np.float64))
+
+    def _stitch_surface(x_range, y_range, surface) -> tuple:
+        X, Y = make_bev_grid(tex_size, tex_size, x_range, y_range)
+        pts = np.stack((X, Y, surface(X, Y)), axis=-1)
+        luts, warped = {}, {}
         for cam in config.CAMERA_NAMES:
             rvec, tvec = extrinsics[cam]
             lut = build_camera_lut(pts, K, D, rvec, tvec, img_w, img_h, cam_name=cam, blend_mode="radial")
-            warped[cam] = cv2.remap(
-                raw_imgs[cam], lut["map_x"], lut["map_y"], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT
-            )
+            warped[cam] = cv2.remap(raw_imgs[cam], lut["map_x"], lut["map_y"], cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_CONSTANT)
             luts[cam] = lut
         norm = normalize_lut_weights(luts)
-        return _compose_weighted(warped, {c: d["weight"] for c, d in norm.items()})
+        return _compose_weighted(warped, {c: d["weight"] for c, d in norm.items()}), X, Y
 
-    bev_img = _stitch_surface(Z_flat)
-    bowl_tex = _stitch_surface(Z_bowl)
+    bev_img, _, _ = _stitch_surface(config.X_RANGE, config.Y_RANGE, _flat)
+    bowl_tex, Xb, Yb = _stitch_surface(config.BOWL_X_RANGE, config.BOWL_Y_RANGE, _bowl)
 
-    # Analytical radial stretch of a vertical pole of height h_obj seen by a camera at height h_cam
-    # Ground-plane projection maps top of pole at radial distance d to:
-    #   d_proj = d + h_obj * d / (h_cam - h_obj)  (diverges as h_obj -> h_cam!)
-    # Wait: for a camera at horizontal distance s from pole base, ray from C=(0,h_cam) through P=(s,h_obj)
-    # hits ground Z=0 at s_proj = s * h_cam / (h_cam - h_obj)  => stretch = s_proj - s = s * h_obj / (h_cam - h_obj)
-    h_cam = 1.25  # Cam_Left height (m)
-    s_dist = 2.5  # Horizontal distance from camera to object (m)
-    obj_heights = np.linspace(0.0, 1.0, 100)
-    flat_error_m = s_dist * obj_heights / (h_cam - obj_heights)
+    setups = {
+        "Cam_Front": {"axis": np.array([1.0, 0.0]), "d": np.linspace(3.0, 9.0, 61)},
+        "Cam_Left": {"axis": np.array([0.0, 1.0]), "d": np.linspace(1.5, 9.0, 76)},
+    }
+    heights = (0.0, 0.5, 1.0)
+    curves = {}
+    samples = {}
+    for cam, s in setups.items():
+        C = camera_position_world(*extrinsics[cam])
+        curves[cam] = {"d": s["d"].tolist(), "camera_height_m": float(C[2])}
+        for h in heights:
+            flat_disp, bowl_disp = [], []
+            for d in s["d"]:
+                base = d * s["axis"]
+                P = np.array([base[0], base[1], h])
+                out = []
+                # Flat plane is unbounded; the bowl is clipped to the rendered mesh.
+                for surf, rmax in ((_flat, None), (_bowl, config.BOWL_MAX_RADIUS)):
+                    hit = ray_surface_intersection(C, P - C, surf, t_max=500.0, max_radius=rmax)
+                    # Signed radial displacement along the outward axis:
+                    # > 0 pushed away from the car, < 0 pulled toward it.
+                    out.append(None if hit is None else float(np.dot(hit[:2] - base, s["axis"])))
+                flat_disp.append(out[0])
+                bowl_disp.append(out[1])
+            curves[cam][f"h{h}"] = {"flat_m": flat_disp, "bowl_m": bowl_disp}
+            for d_q in (4.0, 6.0, 8.0):
+                i = int(np.argmin(np.abs(s["d"] - d_q)))
+                f_v, b_v = flat_disp[i], bowl_disp[i]
+                samples[f"{cam}_h{h}_d{d_q:.0f}"] = {
+                    "flat_m": f_v,
+                    "bowl_m": b_v,
+                    "abs_reduction_pct": (None if (f_v is None or b_v is None or abs(f_v) < 1e-6)
+                                          else float((1.0 - abs(b_v) / abs(f_v)) * 100.0)),
+                }
+                print(f"  {cam} h={h} d={d_q}: flat={f_v} bowl={b_v}")
 
-    # Along parabolic bowl z = c * (r - m)^2 starting at r_m = 4.0m (flat wall rise):
-    # Compute apparent ground-plan radial displacement when projected onto bowl vs Z=0
-    # Pole placed at r = 4.3m from origin (0.3m beyond flat margin)
-    r_pole_rel = np.linspace(0.0, 0.9, 100)
-    bowl_error_m = []
-    for h_obj in obj_heights:
-        # Intersect ray P(t) = (s_dist * t, h_cam + (h_obj - h_cam) * t) for t >= 1
-        # with bowl rise along radial X: z = 0.5 * max(s_dist*(t-1), 0)^2
-        # (starting curve right at object base for clean theoretical upper-bound comparison)
-        ts = np.linspace(1.0, 8.0, 4000)
-        z_ray = h_cam + (h_obj - h_cam) * ts
-        z_wall = config.BOWL_STEEPNESS * (s_dist * (ts - 1.0)) ** 2
-        idx = int(np.argmin(np.abs(z_ray - z_wall)))
-        bowl_error_m.append(float(s_dist * (ts[idx] - 1.0)))
-    bowl_error_m = np.asarray(bowl_error_m)
-
-    # Quantitative example at h_obj = 0.5m
-    idx_05 = int(np.argmin(np.abs(obj_heights - 0.5)))
-    print(
-        f"  At h_obj=0.50m (h_cam={h_cam}m, d={s_dist}m): "
-        f"flat Z=0 radial error = {flat_error_m[idx_05]:.2f} m | "
-        f"parabolic bowl error = {bowl_error_m[idx_05]:.2f} m "
-        f"({(1 - bowl_error_m[idx_05]/flat_error_m[idx_05])*100:.1f}% reduction)"
-    )
-
-    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.5))
+    fig, axes = plt.subplots(1, 4, figsize=(18.0, 4.4))
     axes[0].imshow(cv2.cvtColor(bev_img, cv2.COLOR_BGR2RGB))
-    axes[0].set_title("2D BEV (Z = 0 Plane)\nVertical Poles Stretch Radially")
+    axes[0].set_title("2D BEV (Z = 0), ±5 m")
     axes[0].axis("off")
-
-    # Apply polar clip for visual clarity matching 3D bowl preview
-    r_grid = np.hypot(X, Y)
     bowl_vis = bowl_tex.copy()
-    bowl_vis[r_grid > config.BOWL_CLIP_RADIUS] = (20, 20, 26)
+    bowl_vis[np.hypot(Xb, Yb) > config.BOWL_CLIP_RADIUS] = (20, 20, 26)
     axes[1].imshow(cv2.cvtColor(bowl_vis, cv2.COLOR_BGR2RGB))
-    axes[1].set_title("3D Bowl Texture (Top-Down)\nZ = c·(r − margin)² Beyond 4.0 m")
+    axes[1].set_title(f"3D bowl texture (top-down), ±{config.BOWL_X_RANGE[1]:.0f} m")
     axes[1].axis("off")
-
-    axes[2].plot(obj_heights, flat_error_m, linewidth=2.2, label="Flat Ground Plane (Z = 0)")
-    axes[2].plot(obj_heights, bowl_error_m, linewidth=2.2, linestyle="--", label=f"Parabolic Bowl Wall (c={config.BOWL_STEEPNESS})")
-    axes[2].set_xlabel("Object Height h (m)")
-    axes[2].set_ylabel("Radial Projection Displacement (m)")
-    axes[2].set_title(f"Parallax Stretch (h_cam={h_cam} m, d={s_dist} m)")
-    axes[2].set_ylim(0, 6.0)
-    axes[2].legend(frameon=True)
-
+    for ax, cam in zip(axes[2:], setups):
+        dd = np.asarray(curves[cam]["d"])
+        for h, color in zip(heights, ("tab:green", "tab:blue", "tab:orange")):
+            fl = np.array([np.nan if v is None else v for v in curves[cam][f"h{h}"]["flat_m"]])
+            bw = np.array([np.nan if v is None else v for v in curves[cam][f"h{h}"]["bowl_m"]])
+            ax.plot(dd, fl, color=color, linewidth=2, label=f"flat, h={h} m")
+            ax.plot(dd, bw, color=color, linewidth=2, linestyle="--", label=f"bowl, h={h} m")
+        flat_edge = (config.BOWL_FLAT_RECT_X if cam == "Cam_Front" else config.BOWL_FLAT_RECT_Y) + config.BOWL_FLAT_MARGIN
+        ax.axvline(flat_edge, color="gray", linestyle=":", label="bowl wall starts")
+        ax.set_xlabel("Pole distance from vehicle centre d (m)")
+        ax.axhline(0.0, color="black", linewidth=0.8)
+        ax.set_ylabel("Signed radial displacement (m)")
+        ax.set_ylim(-4, 10)
+        ax.set_title(f"{cam} (camera h = {curves[cam]['camera_height_m']:.2f} m)")
+        ax.legend(fontsize=7, frameon=True)
     fig.suptitle(
-        "2D BEV vs. 3D Bowl Geometry: Ground-Plane Assumption & Parallax Distortion",
-        y=1.02,
-        fontsize=12,
-        fontweight="bold",
+        "Ray-traced parallax vs. the configured bowl — h=0 is a ground point; missing = ray never meets the surface",
+        y=1.02, fontsize=12, fontweight="bold",
     )
     plt.savefig(os.path.join(OUT_IMG_DIR, "bev_vs_bowl_parallax.png"))
     plt.close(fig)
 
     return {
-        "h_cam_m": h_cam,
-        "distance_m": s_dist,
-        "bowl_steepness": config.BOWL_STEEPNESS,
-        "sample_h_0_5m_flat_displacement_m": float(flat_error_m[idx_05]),
-        "sample_h_0_5m_bowl_displacement_m": float(bowl_error_m[idx_05]),
-        "reduction_pct": float((1.0 - bowl_error_m[idx_05] / flat_error_m[idx_05]) * 100.0),
+        "method": (
+            "exact ray-surface intersection with config bowl_z; signed radial displacement "
+            "= (hit_xy - pole_base_xy) . outward_axis; None = ray never meets the surface "
+            "(e.g. object top above the camera on the flat plane, or beyond the bowl rim)"
+        ),
+        "bowl": {
+            "flat_rect_x": config.BOWL_FLAT_RECT_X,
+            "flat_rect_y": config.BOWL_FLAT_RECT_Y,
+            "flat_margin": config.BOWL_FLAT_MARGIN,
+            "steepness": config.BOWL_STEEPNESS,
+            "max_radius": config.BOWL_MAX_RADIUS,
+        },
+        "samples": samples,
+        "curves": curves,
     }
 
 
@@ -580,6 +714,7 @@ def main() -> int:
     _setup_matplotlib()
 
     results = {
+        "environment": _environment(),
         "exp1_end_to_end_synthetic": experiment_1_end_to_end_synthetic_calibration(),
         "exp1b_noise_ablation": experiment_1b_noise_ablation(),
         "exp2_gain_compensation": experiment_2_gain_compensation(),
