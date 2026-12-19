@@ -18,7 +18,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import config
-from svm.geometry import bowl_z, make_bev_grid
+from svm.geometry import arc_length_tex_grid_to_world_3d, bowl_z, make_bev_grid
 from svm.io import (
     ProjectPaths,
     load_extrinsic,
@@ -43,6 +43,7 @@ def stitch_bowl(
     data_dir: str | None = None,
     blend_mode: str | None = None,
     mask_mode: str | None = None,
+    uv_mode: str | None = None,
     gain_comp: bool = False,
     gain_comp_per_channel: bool = False,
     prefer_eval_images: bool = True,
@@ -58,27 +59,44 @@ def stitch_bowl(
     images_dir = paths.resolve_stitch_images_dir(prefer_eval=prefer_eval_images)
     active_blend = blend_mode or config.BLEND_MODE
     active_mask = mask_mode or config.MASK_MODE
+    active_uv = uv_mode or config.BOWL_UV_MODE
     lut_blend_mode = "radial" if active_blend in ("hard_seam", "multiband") else active_blend
 
     X, Y = make_bev_grid(
         config.BOWL_TEX_WIDTH, config.BOWL_TEX_HEIGHT, config.BOWL_X_RANGE, config.BOWL_Y_RANGE
     )
-    Z = bowl_z(
-        X,
-        Y,
-        flat_rect_x=config.BOWL_FLAT_RECT_X,
-        flat_rect_y=config.BOWL_FLAT_RECT_Y,
-        flat_margin=config.BOWL_FLAT_MARGIN,
-        steepness=config.BOWL_STEEPNESS,
-    )
-    pts_3d = np.stack((X, Y, Z), axis=-1)
+    if active_uv == "planar_xy":
+        Z = bowl_z(
+            X,
+            Y,
+            flat_rect_x=config.BOWL_FLAT_RECT_X,
+            flat_rect_y=config.BOWL_FLAT_RECT_Y,
+            flat_margin=config.BOWL_FLAT_MARGIN,
+            steepness=config.BOWL_STEEPNESS,
+        )
+        pts_3d = np.stack((X, Y, Z), axis=-1)
+    elif active_uv == "arc_length":
+        pts_3d = arc_length_tex_grid_to_world_3d(
+            X,
+            Y,
+            max_radius=config.BOWL_MAX_RADIUS,
+            flat_rect_x=config.BOWL_FLAT_RECT_X,
+            flat_rect_y=config.BOWL_FLAT_RECT_Y,
+            flat_margin=config.BOWL_FLAT_MARGIN,
+            steepness=config.BOWL_STEEPNESS,
+        )
+    else:
+        raise ValueError(f"Unknown uv_mode: {active_uv!r}")
 
     raw_luts = {}
     frames = {}
     warped_frames = {}
     valid_masks = {}
 
-    print(f"Stitching 3D bowl ({active_mask} mask, {active_blend} blend) from {images_dir}...")
+    print(
+        f"Stitching 3D bowl ({active_mask} mask, {active_blend} blend, {active_uv} UV) "
+        f"from {images_dir}..."
+    )
     for cam in config.CAMERA_NAMES:
         ext_path = paths.extrinsic_npz(cam)
         img_path = os.path.join(images_dir, f"{cam}.png")
@@ -205,6 +223,7 @@ def stitch_bowl(
             "bowl_flat_rect_y": config.BOWL_FLAT_RECT_Y,
             "bowl_flat_margin": config.BOWL_FLAT_MARGIN,
             "bowl_steepness": config.BOWL_STEEPNESS,
+            "uv_mode": active_uv,
             "mask_mode": active_mask,
             "blend_mode": active_blend,
             "gain_comp": gain_comp,
@@ -229,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
     )
     parser.add_argument("--mask-mode", choices=("elliptical", "circular"), default=None)
+    parser.add_argument(
+        "--uv-mode",
+        choices=("planar_xy", "arc_length"),
+        default=None,
+        help="Bowl UV parameterization (default: config.BOWL_UV_MODE)",
+    )
     parser.add_argument("--gain-comp", action="store_true", help="Enable exposure gain compensation")
     parser.add_argument(
         "--gain-comp-per-channel",
@@ -241,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         data_dir=args.data_dir,
         blend_mode=args.blend_mode,
         mask_mode=args.mask_mode,
+        uv_mode=args.uv_mode,
         gain_comp=args.gain_comp or args.gain_comp_per_channel,
         gain_comp_per_channel=args.gain_comp_per_channel,
         debug=args.debug,

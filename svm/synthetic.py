@@ -407,6 +407,8 @@ def render_fisheye_scene(
     show_parking_lines: bool = True,
     exposure_scale: float = 1.0,
     color_gains_bgr: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+    vignetting_coeffs: Optional[Tuple[float, float]] = None,
+    specular_strength: float = 0.0,
     noise_std: float = 0.0,
     rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
@@ -425,6 +427,9 @@ def render_fisheye_scene(
     # Closest hit buffer
     t_min = np.full((img_h, img_w), np.inf, dtype=np.float64)
 
+    sun_dir = np.array([0.35, 0.25, 0.90], dtype=np.float64)
+    sun_dir /= np.linalg.norm(sun_dir)
+
     # Ground plane Z = 0
     dz = dirs_w[..., 2]
     hit_g = valid_fov & (dz < -1e-6)
@@ -433,17 +438,23 @@ def render_fisheye_scene(
     if np.any(hit_g):
         gx = origin[0] + t_g[hit_g] * dirs_w[hit_g, 0]
         gy = origin[1] + t_g[hit_g] * dirs_w[hit_g, 1]
-        img[hit_g] = _shade_ground(
+        ground_col = _shade_ground(
             gx,
             gy,
             pads=pads,
             show_metric_grid=show_metric_grid,
             show_parking_lines=show_parking_lines,
         )
+        if specular_strength > 0.0:
+            # View-dependent Blinn-Phong wet-asphalt reflection breaks Lambertian assumption
+            view_dir = -dirs_w[hit_g]
+            half_vec = sun_dir[None, :] + view_dir
+            half_norm = np.linalg.norm(half_vec, axis=-1, keepdims=True)
+            half_vec = half_vec / np.maximum(half_norm, 1e-8)
+            spec = np.power(np.clip(half_vec[:, 2], 0.0, 1.0), 24.0) * float(specular_strength) * 165.0
+            ground_col = ground_col + spec[:, np.newaxis].astype(np.float32)
+        img[hit_g] = ground_col
         t_min[hit_g] = t_g[hit_g]
-
-    sun_dir = np.array([0.35, 0.25, 0.90], dtype=np.float64)
-    sun_dir /= np.linalg.norm(sun_dir)
 
     for cyl in cylinders:
         tc, nc, cc = _intersect_cylinder(origin, dirs_w, cyl)
@@ -465,6 +476,16 @@ def render_fisheye_scene(
 
     # Mask pixels outside valid fisheye circle
     img[~valid_fov] = 0.0
+
+    # Optical radial vignetting falloff V(r) = 1 + v1*r^2 + v2*r^4
+    if vignetting_coeffs is not None:
+        v1, v2 = vignetting_coeffs
+        cx_v, cy_v = float(K[0, 2]), float(K[1, 2])
+        r_max = max(float(np.hypot(cx_v, cy_v)), 1.0)
+        uu, vv = np.meshgrid(np.arange(img_w, dtype=np.float32), np.arange(img_h, dtype=np.float32))
+        r2 = ((uu - cx_v) ** 2 + (vv - cy_v) ** 2) / (r_max * r_max)
+        vig = np.clip(1.0 + float(v1) * r2 + float(v2) * (r2 * r2), 0.15, 1.2)
+        img *= vig[..., np.newaxis]
 
     # Photometric exposure / white-balance perturbation
     gains = np.array(color_gains_bgr, dtype=np.float32).reshape(1, 1, 3) * float(exposure_scale)
@@ -700,3 +721,131 @@ def generate_synthetic_dataset(
     gt_path = os.path.join(data_dir, "ground_truth.json")
     save_json(gt_path, gt)
     return gt
+
+
+def render_parking_maneuver_sequence(
+    num_frames: int = 24,
+    img_w: int = 640,
+    img_h: int = 480,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Tuple[np.ndarray, np.ndarray]], List[Dict[str, object]]]:
+    """Render a multi-frame reverse-parking sequence with dynamic lighting & steering.
+
+    Moves the world parking bay & obstacles relative to the vehicle frame across
+    ``num_frames`` steps while varying rear-camera shadow exposure, returning
+    per-frame raw camera dicts and steering angles for real-time playback/testing.
+    """
+    K, D, extrinsics = default_surround_rig(img_w=img_w, img_h=img_h)
+    rays_cam, valid_fov = pixel_rays_cam(img_w, img_h, K, D)
+    sun_dir = np.array([0.35, 0.25, 0.90], dtype=np.float64)
+    sun_dir /= np.linalg.norm(sun_dir)
+
+    # Precompute world-frame ray directions per camera
+    cam_rays = {}
+    for cam, (rvec, tvec) in extrinsics.items():
+        R, _ = cv2.Rodrigues(rvec)
+        origin = (-R.T @ tvec).ravel()
+        cam_rays[cam] = (origin, rays_cam @ R)
+
+    # World obstacles anchored to the parking bay (two parked cars flanking the stall + rear wall bollards)
+    base_boxes = [
+        BoxObstacle(x_min=-6.6, x_max=-1.8, y_min=1.55, y_max=3.45, height=1.35, color_bgr=(95.0, 82.0, 72.0)),
+        BoxObstacle(x_min=-6.6, x_max=-1.8, y_min=-3.45, y_max=-1.55, height=1.35, color_bgr=(72.0, 88.0, 110.0)),
+    ]
+    base_cyls = [
+        CylinderObstacle(x=-6.8, y=1.35, radius=0.14, height=1.3),
+        CylinderObstacle(x=-6.8, y=-1.35, radius=0.14, height=1.3),
+    ]
+
+    seq: List[Dict[str, object]] = []
+    for f_idx in range(num_frames):
+        u = f_idx / float(max(num_frames - 1, 1))
+        # Smooth reverse S-curve into stall at x_stall = -4.2, y_stall = 0
+        # Vehicle moves backward (bay moves forward +X relative to car)
+        bay_shift_x = 3.2 * u
+        bay_shift_y = 1.15 * (1.0 - u) ** 2
+        bay_yaw = math.radians(-16.0 * (1.0 - u))
+        steer_deg = 26.0 * (1.0 - u) - 4.0 * math.sin(u * math.pi)
+
+        c_y, s_y = math.cos(-bay_yaw), math.sin(-bay_yaw)
+
+        # Shadow sweeps over rear camera as vehicle backs under parking canopy
+        cam_exposures = {
+            "Cam_Front": 1.05 + 0.15 * u,
+            "Cam_Left": 1.00 - 0.12 * u,
+            "Cam_Right": 1.02 - 0.08 * u,
+            "Cam_Back": 1.05 - 0.42 * u,  # drops down to 0.63x in stall shadow!
+        }
+
+        frames_bgr: Dict[str, np.ndarray] = {}
+        for cam, (origin, dirs_w) in cam_rays.items():
+            img = np.empty((img_h, img_w, 3), dtype=np.float32)
+            sky_t = np.clip(dirs_w[..., 2], 0.0, 1.0)[..., np.newaxis]
+            img[...] = (1.0 - sky_t) * np.array([210.0, 198.0, 185.0]) + sky_t * np.array([180.0, 130.0, 90.0])
+            t_min = np.full((img_h, img_w), np.inf, dtype=np.float64)
+
+            dz = dirs_w[..., 2]
+            hit_g = valid_fov & (dz < -1e-6)
+            t_g = np.where(hit_g, -origin[2] / np.where(hit_g, dz, -1.0), np.inf)
+            hit_g &= (t_g > 1e-4) & (t_g < 40.0)
+            if np.any(hit_g):
+                wx = origin[0] + t_g[hit_g] * dirs_w[hit_g, 0] - bay_shift_x
+                wy = origin[1] + t_g[hit_g] * dirs_w[hit_g, 1] - bay_shift_y
+                # Rotate into parking-bay coordinates
+                bx = c_y * wx - s_y * wy
+                by = s_y * wx + c_y * wy
+                ground = _shade_ground(bx, by, pads=(), show_metric_grid=True, show_parking_lines=True)
+                # Paint crisp target parking stall lines around x in [-6.8, -1.8], y in [-1.35, 1.35]
+                stall = (
+                    ((np.abs(np.abs(by) - 1.35) < 0.05) & (bx >= -6.8) & (bx <= -1.8))
+                    | ((np.abs(bx + 6.8) < 0.06) & (np.abs(by) <= 1.35))
+                )
+                ground[stall] = (55.0, 215.0, 245.0)
+                img[hit_g] = ground
+                t_min[hit_g] = t_g[hit_g]
+
+            # Transform ray origin & dirs into bay frame for rigid obstacle intersection
+            o_bay = np.array(
+                [
+                    c_y * (origin[0] - bay_shift_x) - s_y * (origin[1] - bay_shift_y),
+                    s_y * (origin[0] - bay_shift_x) + c_y * (origin[1] - bay_shift_y),
+                    origin[2],
+                ],
+                dtype=np.float64,
+            )
+            dirs_bay = np.stack(
+                (
+                    c_y * dirs_w[..., 0] - s_y * dirs_w[..., 1],
+                    s_y * dirs_w[..., 0] + c_y * dirs_w[..., 1],
+                    dirs_w[..., 2],
+                ),
+                axis=-1,
+            )
+            for cyl in base_cyls:
+                tc, nc, cc = _intersect_cylinder(o_bay, dirs_bay, cyl)
+                m = valid_fov & (tc < t_min)
+                if np.any(m):
+                    ndotl = np.clip(np.sum(nc[m] * sun_dir, axis=-1), 0.0, 1.0)
+                    img[m] = cc[m] * (0.45 + 0.55 * ndotl).astype(np.float32)[..., np.newaxis]
+                    t_min[m] = tc[m]
+            for box in base_boxes:
+                tb, nb, cb = _intersect_box(o_bay, dirs_bay, box)
+                m = valid_fov & (tb < t_min)
+                if np.any(m):
+                    ndotl = np.clip(np.sum(nb[m] * sun_dir, axis=-1), 0.0, 1.0)
+                    img[m] = cb[m] * (0.45 + 0.55 * ndotl).astype(np.float32)[..., np.newaxis]
+                    t_min[m] = tb[m]
+
+            img[~valid_fov] = 0.0
+            img *= float(cam_exposures[cam])
+            frames_bgr[cam] = np.clip(np.rint(img), 0.0, 255.0).astype(np.uint8)
+
+        seq.append(
+            {
+                "frame_idx": f_idx,
+                "steering_deg": float(steer_deg),
+                "exposures": cam_exposures,
+                "frames_bgr": frames_bgr,
+            }
+        )
+
+    return K, D, extrinsics, seq

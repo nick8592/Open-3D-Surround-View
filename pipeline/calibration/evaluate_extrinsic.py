@@ -17,17 +17,25 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import config
-from svm.calibration import compute_reprojection_error, detect_chessboard_corners
+from svm.calibration import (
+    compute_reprojection_error,
+    detect_chessboard_corners,
+    validate_eol_calibration,
+)
 from svm.geometry import get_pad_3d_points
-from svm.io import ProjectPaths, load_extrinsic, load_intrinsics, save_json
+from svm.io import ProjectPaths, load_extrinsic, load_intrinsics, load_json, save_json
 
 
-def evaluate_extrinsic(data_dir: str | None = None) -> dict:
+def evaluate_extrinsic(
+    data_dir: str | None = None,
+    eol_check: bool = False,
+) -> dict:
     paths = ProjectPaths.default(data_dir)
     os.makedirs(paths.extrinsic_debug_dir, exist_ok=True)
 
     K, D = load_intrinsics(paths.intrinsic_params_npz)
     report = {}
+    extrinsics_loaded = {}
 
     print("\nVerifying Extrinsics via Fisheye Reprojection Error...\n" + "-" * 56)
     for cam, pad_center in config.CALIB_PAD_CENTER.items():
@@ -42,6 +50,7 @@ def evaluate_extrinsic(data_dir: str | None = None) -> dict:
             print(f"[{cam}] Failed to read image.")
             continue
         rvec, tvec = load_extrinsic(ext_path)
+        extrinsics_loaded[cam] = (rvec, tvec)
 
         obj_pts, pattern_size = get_pad_3d_points(
             pad_center[0],
@@ -82,16 +91,35 @@ def evaluate_extrinsic(data_dir: str | None = None) -> dict:
 
         cv2.imwrite(os.path.join(paths.extrinsic_debug_dir, f"reproject_{cam}.png"), vis)
 
+    if eol_check:
+        intr_summary_path = os.path.join(paths.intrinsic_params_dir, "intrinsic_summary.json")
+        intr_rms = None
+        if os.path.exists(intr_summary_path):
+            intr_rms = load_json(intr_summary_path).get("rms_px")
+        eol = validate_eol_calibration(K, extrinsics_loaded, report, intrinsic_rms_px=intr_rms)
+        report["eol_validation"] = eol
+        status = "PASS" if eol["passed"] else "FAIL"
+        print(f"EOL Tolerance Gate: {status}")
+        for msg in eol["failures"]:
+            print(f"  [EOL FAIL] {msg}")
+
     save_json(os.path.join(paths.extrinsic_debug_dir, "extrinsic_eval.json"), report)
     print("-" * 56 + f"\nVisual results saved to: {paths.extrinsic_debug_dir}")
+    if eol_check and not report["eol_validation"]["passed"]:
+        raise RuntimeError("EOL calibration validation failed")
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate extrinsic calibration reprojection error.")
     parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument(
+        "--eol-check",
+        action="store_true",
+        help="Enforce End-of-Line (EOL) factory tolerance gates and fail on violation",
+    )
     args = parser.parse_args(argv)
-    evaluate_extrinsic(data_dir=args.data_dir)
+    evaluate_extrinsic(data_dir=args.data_dir, eol_check=args.eol_check)
     return 0
 
 

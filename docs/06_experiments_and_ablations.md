@@ -126,3 +126,44 @@ A pole of height $h$ stands at distance $d$ from the vehicle centre on the outwa
 - The cost is on the ground: a ground point on the wall is pulled toward the car (−2.0 to −2.9 m at 8 m), because the wall is not where the ground is. This is the usual bowl trade-off and is the reason the flat floor is kept large enough to hold the calibration pads.
 
 v0.2 reported "−54.9%" from a ray intersected with a wall that started at the pole's base, not with the configured bowl (which was flat at that distance and only ~0.3 m high at its rim). That number is withdrawn.
+
+---
+
+## Experiment 5: Dynamic Driving Sequence — Fixed vs. Online Gain Tracking
+
+Simulates a 24-frame reverse-parking maneuver (`640×480`) where the rear camera enters a canopy shadow (`Cam_Back` exposure drops linearly from `1.05×` down to `0.63×` while `Cam_Front` stays at `1.05×–1.20×`):
+
+![Dynamic Driving Sequence Gain Tracking](images/experiments/online_gain_sequence.png)
+
+| Method | Final Frame Rear Overlap MAE (/255) |
+|---|---:|
+| No Gain Compensation | 17.54 |
+| Static Frame-0 Gain (v0.3) | 22.22 |
+| **Online Sparse Gain + EMA (v0.4)** | **9.43** |
+
+Static stitching-time gains actively degrade once lighting shifts away from the calibration snapshot, whereas `OnlineGainCompensator` tracks the changing `Exp_Front / Exp_Back` ratio per frame using sparse LUT overlap samples.
+
+---
+
+## Experiment 6: Checkerboard-Free Field Drift Self-Calibration
+
+Simulates 1°–1.5° mount bumps on `Cam_Left`, `Cam_Back`, and `Cam_Right` alongside independent exposure drift (`0.86×–1.18×`). `svm.calibration.refine_extrinsics_photometric` runs coarse-to-fine unquantized bilinear optimization on natural $Z = 0$ road markings (no checkerboards):
+
+![Photometric Self-Calibration](images/experiments/photometric_self_calib.png)
+
+| State | Mean Rotation Error (°) | Overlap MAE (/255) | Overlap SSIM |
+|---|---:|---:|---:|
+| Ground Truth | 0.000° | 5.21 | 0.8608 |
+| Bumped Mounts (1°–1.5°) | 1.696° | 22.44 | 0.5101 |
+| **Photometric Self-Calibrated** | **0.489°** | **8.84** | **0.7737** |
+
+---
+
+## Experiment 7: 3D Bowl UV Parameterization (`planar_xy` vs. `arc_length`)
+
+Compares surface texel resolution on a steep bowl wall ($c = 0.35\text{ m}^{-1}$, `tex_n = 600` across `±10 m`):
+
+![Bowl UV Parameterization](images/experiments/arc_length_bowl_uv.png)
+
+- **`planar_xy`:** surface resolution drops with wall slope as $1/\sqrt{1 + Z'^2}$, compressing rim walls down to **`6.85 px/m`** at $r = 9.0\text{ m}$.
+- **`arc_length`:** allocates texture radius proportionally to 3D surface arc length, holding a uniform **`14.45 px/m`** across the steep wall (**`2.11×`** higher rim resolution).

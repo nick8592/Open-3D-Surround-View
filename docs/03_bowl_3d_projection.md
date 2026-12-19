@@ -76,10 +76,16 @@ Verified against central finite differences to $< 10^{-5}$ in [`tests/test_geome
 
 ---
 
-## 3.4 Limitations & Future Work (UV Parameterization)
+## 3.4 UV Parameterization: `planar_xy` vs. `arc_length`
 
-Because the current texture/LUT grid is parameterized over top-down $(X, Y)$ coordinates, very steep or nearly vertical walls compress many vertical meters into fewer texels. Extending the architecture to either:
-1. **Polar arc-length UV parameterization** $(\theta, s(r))$, or
-2. **Per-vertex projection attributes** interpolated in the GLSL fragment shader
+By default (`BOWL_UV_MODE = "planar_xy"`), the bowl texture/LUT grid is parameterized over top-down $(X, Y)$ coordinates. On shallow walls this works well, but on steep walls the surface resolution drops as $1/\sqrt{1 + (\partial Z / \partial r)^2}$.
 
-would support taller multi-meter bowl walls with uniform wall texel density and is a natural next research exercise on top of `svm.geometry`.
+Passing `--uv-mode arc_length` to `build_bowl.py` and `stitching_bowl.py` switches to **radial 3D surface arc-length parameterization** (`svm.geometry.bowl_surface_arc_length` & `arc_length_tex_grid_to_world_3d`):
+
+$$
+s(x, y) = \int_0^1 \sqrt{r^2 + \bigl(x\,\partial_x Z(tx, ty) + y\,\partial_y Z(tx, ty)\bigr)^2}\, dt,
+\qquad
+r_{\text{tex}}(x, y) = \frac{s(x, y)}{S_{\max}} R_{\max}
+$$
+
+Because $r_{\text{tex}}$ scales proportionally with true 3D surface arc length along every ray $\theta$ (with no $\theta = \pm\pi$ branch cut), steep walls retain uniform texel density (measured **2.11× higher** rim resolution at $c = 0.35\text{ m}^{-1}$ in Experiment 7). Extending this further to per-vertex GPU projection attributes interpolated directly in the fragment shader remains an open exercise on top of `svm.geometry`.

@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.4.0 — Production-vehicle & online-adaptation release
+
+Moves the pipeline closer to automotive production Surround-View Monitor (SVM)
+architectures while keeping all research baselines and parity checks intact.
+
+### Added
+- **Online per-frame photometric gain adaptation (`svm.photometric.OnlineGainCompensator`):**
+  precomputes sparse overlap coordinates directly from LUTs, rejects localized
+  glare/shadow outliers, applies EMA temporal smoothing, and updates CPU paths
+  and OpenGL shader `uGain[4]` live per frame (`--online-gain`, `--online-gain-per-channel`).
+  Maintains **59.22 FPS** end-to-end on GPU (`Apple M1 Pro`, PBO + live gain).
+- **Ackermann ADAS predictive trajectories & 3D vehicle chassis (`svm/adas.py`):**
+  kinematic bicycle-model wheel tracks, outer clearance envelope, 0.5/1.0/2.0/3.0 m
+  distance rungs, anti-aliased 2D BEV overlay, and unified 3D ribbon + low-poly
+  sedan proxy mesh (`--show-car`, `--steer-deg`, `--forward`) rendered in OpenGL
+  via `shaders/overlay.vert` and `shaders/overlay.frag`.
+- **Production GPU infotainment presets & streaming (`render_bowl_opengl.py`):**
+  added `--view-mode orbit|chase|topdown|split` (`split` renders top-down 360°
+  and 3D chase side by side), double-buffered PBO DMA upload (`--use-pbo`),
+  `GPUBowlSession` context manager for multi-frame playback, and `--lut-precision float16`
+  (`RG16F`/`RGBA16F`, halving LUT VRAM footprint with **46.25 dB PSNR / 0.99900 SSIM**
+  vs. `float32` CPU reference).
+- **Arc-length 3D bowl UV parameterization (`--uv-mode arc_length`):**
+  Gauss–Legendre radial 3D surface arc-length mapping in `svm/geometry.py`,
+  giving uniform **14.45 px/m** wall texel density on steep `c=0.35` walls where
+  `planar_xy` drops to `6.85 px/m` (**2.11×** higher rim resolution).
+- **Checkerboard-free field drift self-calibration (`svm.calibration.refine_extrinsics_photometric`):**
+  coarse-to-fine unquantized float64 bilinear photometric alignment on natural
+  `Z = 0` overlap textures (recovers 1–1.5° mount bumps from `1.70° → 0.49°` and
+  overlap MAE `22.44 → 8.84 / 255`).
+- **End-of-Line (EOL) factory calibration gates (`--eol-check`)** via
+  `svm.calibration.validate_eol_calibration`.
+- **Radial lens vignetting & non-Lambertian simulation/correction:**
+  vignetting + wet-asphalt specular sheen in `svm/synthetic.py`; log-space radial
+  polynomial estimator `estimate_radial_vignetting` and correction in `svm/photometric.py`.
+- **Real-time CPU multi-band composition (`compose_multiband_from_luts`)** and
+  dynamic split-screen reverse-parking sequence demo (`pipeline/gpu_render/render_parking_demo.py`).
+- **Experiments 5–7** in `experiments/run_ablation_suite.py` and **8 new tests** in
+  `tests/test_v04_production.py` (**61 tests total**).
+
+### Known limitations
+- Real-time GPU rendering uses LUT weights (`radial`, `seam_feather`, `hard_seam`);
+  multi-band Laplacian blending runs on the CPU path (~2.02 FPS at `1000×1000`)
+  and is not yet implemented as a multi-pass OpenGL FBO pyramid.
+- Photometric self-calibration optimizes rotation around each camera's optical
+  center by default (`optimize_translation=False`) to avoid planar depth-rotation
+  ambiguity; large physical bracket translations still require checkerboard calibration.
+- Validation remains synthetic (including vignetting and specular ground); real
+  vehicle camera logs are not bundled in the repository.
+
 ## 0.3.0 — Research-validity release
 
 v0.2 made the pipeline modular and reproducible, but a review found that several

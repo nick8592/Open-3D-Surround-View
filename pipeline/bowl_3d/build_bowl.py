@@ -20,9 +20,10 @@ from svm.geometry import build_bowl_mesh
 from svm.io import ProjectPaths, write_obj
 
 
-def build_and_save(data_dir: str | None = None) -> str:
+def build_and_save(data_dir: str | None = None, uv_mode: str | None = None) -> str:
     paths = ProjectPaths.default(data_dir)
     os.makedirs(paths.bowl_dir, exist_ok=True)
+    active_uv = uv_mode or config.BOWL_UV_MODE
 
     vertices, uvs, normals, faces = build_bowl_mesh(
         max_radius=config.BOWL_MAX_RADIUS,
@@ -34,6 +35,7 @@ def build_and_save(data_dir: str | None = None) -> str:
         steepness=config.BOWL_STEEPNESS,
         x_range=config.BOWL_X_RANGE,
         y_range=config.BOWL_Y_RANGE,
+        uv_mode=active_uv,
     )
 
     write_obj(
@@ -57,8 +59,14 @@ def build_and_save(data_dir: str | None = None) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build rounded-rectangle 3D bowl OBJ mesh.")
     parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument(
+        "--uv-mode",
+        choices=("planar_xy", "arc_length"),
+        default=None,
+        help="Bowl UV parameterization (default: config.BOWL_UV_MODE)",
+    )
     args = parser.parse_args(argv)
-    build_and_save(data_dir=args.data_dir)
+    build_and_save(data_dir=args.data_dir, uv_mode=args.uv_mode)
     return 0
 
 

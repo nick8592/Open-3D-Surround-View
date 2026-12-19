@@ -48,9 +48,12 @@ Y_RANGE = (-5.0, 5.0)  # Meters: (-Y right .. +Y left)
 BEV_WIDTH = int(round((Y_RANGE[1] - Y_RANGE[0]) * PIXELS_PER_METER))
 BEV_HEIGHT = int(round((X_RANGE[1] - X_RANGE[0]) * PIXELS_PER_METER))
 
-# Car Dimensions (for optional UI overlay and masking)
+# Car Dimensions (for UI overlay, ADAS trajectories, and 3D vehicle proxy)
 CAR_LENGTH = 4.8  # Meters along X (forward)
 CAR_WIDTH = 1.9   # Meters along Y (left/right)
+CAR_WHEELBASE = 2.85   # Meters between front and rear axles
+CAR_TRACK_WIDTH = 1.62 # Meters between left and right wheel centers
+CAR_REAR_AXLE_X = -1.425  # Rear axle X coordinate in vehicle-center frame
 DRAW_CAR_MASK = False
 
 # 3D Bowl Geometry Parameters (shared by build_bowl.py, stitching_bowl.py and GPU export)
@@ -77,6 +80,7 @@ BOWL_FLAT_RECT_X = 3.0   # Half-length (along forward X) of inner flat rectangle
 BOWL_FLAT_RECT_Y = 1.5   # Half-width  (along lateral Y) of inner flat rectangle (meters)
 BOWL_FLAT_MARGIN = 1.5   # Additional flat radial margin before parabolic rise (meters)
 BOWL_STEEPNESS = 0.12    # Parabolic coefficient (m^-1) controlling wall steepness
+BOWL_UV_MODE = "planar_xy"  # "planar_xy" (top-down XY) or "arc_length" (uniform wall texel density)
 
 # Projection Mask & Blending Tuning
 MASK_RADIUS_SCALE = 1.05   # > 1.0 keeps more pixels near lens boundary

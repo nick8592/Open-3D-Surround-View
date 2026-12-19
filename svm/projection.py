@@ -7,6 +7,8 @@ from typing import Dict, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from svm.photometric import blend_multiband
+
 
 # Nominal outward viewing angle (radians) of each surround camera in vehicle frame
 CAMERA_YAW_RAD: Dict[str, float] = {
@@ -210,6 +212,7 @@ def compose_from_luts(
     luts: Mapping[str, Mapping[str, np.ndarray]],
     cameras: Optional[Sequence[str]] = None,
     return_alpha: bool = False,
+    gains_override: Optional[Mapping[str, np.ndarray]] = None,
 ) -> np.ndarray:
     """Composite surround-view image from raw camera frames and normalized LUTs."""
     cam_list = list(cameras) if cameras is not None else [c for c in luts if c in frames]
@@ -232,9 +235,11 @@ def compose_from_luts(
             borderValue=(0, 0, 0),
         )
         weight = lut["weight"]
-        gain = lut.get("gain")
+        gain = gains_override.get(cam) if gains_override is not None else lut.get("gain")
         if gain is not None and weight.ndim == 2:
-            # Per-channel BGR photometric gain solved at stitching time
+            # Per-channel BGR photometric gain (stitching-time or online override)
+            warped = warped.astype(np.float32) * np.asarray(gain, dtype=np.float32).reshape(1, 1, 3)
+        elif gains_override is not None and weight.ndim == 3:
             warped = warped.astype(np.float32) * np.asarray(gain, dtype=np.float32).reshape(1, 1, 3)
         if weight.ndim == 2:
             acc += warped.astype(np.float32) * weight[..., np.newaxis]
@@ -249,6 +254,58 @@ def compose_from_luts(
 
     bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
     bgra[..., 3] = np.clip(np.rint(alpha_acc * 255.0), 0.0, 255.0).astype(np.uint8)
+    return bgra
+
+
+def compose_multiband_from_luts(
+    frames: Mapping[str, np.ndarray],
+    luts: Mapping[str, Mapping[str, np.ndarray]],
+    cameras: Optional[Sequence[str]] = None,
+    levels: int = 4,
+    gains_override: Optional[Mapping[str, np.ndarray]] = None,
+    return_alpha: bool = False,
+) -> np.ndarray:
+    """Real-time CPU multi-band Laplacian pyramid composition directly from LUTs."""
+    cam_list = list(cameras) if cameras is not None else [c for c in luts if c in frames]
+    if not cam_list:
+        raise ValueError("No matching cameras between frames and luts")
+
+    warped_frames: Dict[str, np.ndarray] = {}
+    weights: Dict[str, np.ndarray] = {}
+    valid_masks: Dict[str, np.ndarray] = {}
+
+    for cam in cam_list:
+        lut = luts[cam]
+        warped = cv2.remap(
+            frames[cam],
+            lut["map_x"],
+            lut["map_y"],
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
+        gain = gains_override.get(cam) if gains_override is not None else lut.get("gain")
+        if gain is not None:
+            g = np.asarray(gain, dtype=np.float32).reshape(1, 1, 3)
+            warped = np.clip(np.rint(warped.astype(np.float32) * g), 0.0, 255.0).astype(np.uint8)
+        warped_frames[cam] = warped
+        w = lut["weight"]
+        weights[cam] = w[..., 0] if w.ndim == 3 else w
+        valid_masks[cam] = (
+            np.asarray(lut["valid_mask"], dtype=bool)
+            if "valid_mask" in lut
+            else (weights[cam] > 1e-6)
+        )
+
+    bgr = blend_multiband(
+        warped_frames, weights, cameras=cam_list, levels=levels, valid_masks=valid_masks
+    )
+    if not return_alpha:
+        return bgr
+
+    total_w = np.clip(sum(weights[c] for c in cam_list), 0.0, 1.0)
+    bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+    bgra[..., 3] = np.clip(np.rint(total_w * 255.0), 0.0, 255.0).astype(np.uint8)
     return bgra
 
 

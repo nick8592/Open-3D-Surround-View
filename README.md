@@ -2,10 +2,10 @@
 
 An open-source, end-to-end Python and OpenGL 3.3 Core pipeline for **equidistant fisheye camera calibration**, **2D Bird's-Eye View (BEV) stitching**, **photometric gain & multi-band Laplacian blending**, **$C^1$ rounded-rectangle 3D bowl projection**, and **reproducible quantitative evaluation**—designed for research and learning.
 
-- **Works with or without Blender:** includes a pure-Python analytical equidistant fisheye simulator (`svm/synthetic.py`) with exact ground-truth $(\mathbf{K}, \mathbf{D}, \mathbf{r}_k, \mathbf{t}_k)$ so students and researchers can run the entire calibration, ablation, and evaluation suite on any laptop or CI runner.
+- **Works with or without Blender:** includes a pure-Python analytical equidistant fisheye simulator (`svm/synthetic.py`) with exact ground-truth $(\mathbf{K}, \mathbf{D}, \mathbf{r}_k, \mathbf{t}_k)$, radial vignetting, specular ground sheen, and dynamic multi-frame parking sequences.
+- **Production-vehicle architecture:** real-time `OnlineGainCompensator` (`uGain[4]` live updates at **59.22 FPS** with PBO streaming), Ackermann steering predictive guidelines + 3D sedan proxy (`svm/adas.py`), `split` infotainment viewports, `float16` LUT export (50% VRAM savings), arc-length bowl UVs, checkerboard-free photometric drift self-calibration, and End-of-Line (`--eol-check`) tolerance gates.
 - **Shared mathematical core (`svm/`):** thin CLI scripts in `pipeline/` call pure, unit-tested functions so geometry, projection, metrics, and asset I/O never drift out of sync.
-- **CPU ↔ GPU shader parity:** an orthographic, unlit, top-down OpenGL 3.3 Core render matches the CPU bowl texture to **65.02 dB PSNR / 0.99975 SSIM** (`MAE = 0.020/255`). This checks LUT sampling, gains and blending in the shader; the top-down view projects Z away, so it does not validate the 3D surface or the perspective view.
-- **v0.3 corrections:** the bowl defaults, the parallax and blending experiments, and the refinement statistics were redesigned after review. See [`CHANGELOG.md`](CHANGELOG.md) and the note at the top of [`docs/06`](docs/06_experiments_and_ablations.md); v0.2 headline numbers for those experiments are withdrawn.
+- **CPU ↔ GPU shader parity:** an orthographic, unlit, top-down OpenGL 3.3 Core render matches the CPU bowl texture to **65.02 dB PSNR / 0.99975 SSIM** (`MAE = 0.020/255`, `float32`) and **46.25 dB PSNR / 0.99900 SSIM** (`float16`). This checks LUT sampling, gains and blending in the shader; the top-down view projects Z away, so it does not validate the 3D surface or the perspective view.
 
 ---
 
@@ -37,21 +37,27 @@ python3 pipeline/synthetic_capture/generate_synthetic_dataset.py \
   --with-eval --with-gpu-render
 ```
 
-### 3. Reproducible Research Ablations & Benchmarks
+### 3. Production Split-Screen Parking Demo & Research Ablations
 ```bash
-# Run all 4 controlled ablations + generate figures in docs/images/experiments/
+# Render 24-frame dynamic split-screen parking demo (PBO + float16 + online gain + ADAS)
+python3 pipeline/gpu_render/render_parking_demo.py
+
+# Run all 7 controlled ablations + generate figures in docs/images/experiments/
 python3 experiments/run_ablation_suite.py
 
-# Measure CPU/GPU throughput and CPU-vs-GPU orthographic parity
+# Measure CPU/GPU throughput (including PBO, online gain, float16) and shader parity
 python3 benchmarks/run_benchmarks.py
 
-# Run unit & integration test suite
+# Run unit & integration test suite (61 tests)
 pytest -v
 ```
 
 ---
 
 ## Visual Overview
+
+### Production Split-Screen Parking Maneuver (360° Top-Down + 3D Chase + Online Gain + Ackermann ADAS)
+![Production Split-Screen Parking Maneuver](docs/images/parking_maneuver_split.gif)
 
 ### End-to-End Pipeline (`Fisheye Inputs → 2D BEV → 3D Bowl Texture`)
 ![Comparison Output](docs/images/comparison.png)
@@ -66,7 +72,10 @@ See [`docs/06_experiments_and_ablations.md`](docs/06_experiments_and_ablations.m
 | **Gain & white-balance compensation** (`0.74×–1.32×` + BGR drift) | Overlap MAE reduced `31.23 → 7.68 / 255` (**−75.4%**), SSIM `0.815 → 0.901` |
 | **Blending trade-off** (fixed region, 5 methods) | No method wins both axes: `radial` has the least visible seam but ghosts on 90% of disagreeing pixels; `hard_seam` never ghosts but shows the full exposure step |
 | **Configured bowl vs. flat BEV** (ray-traced) | Pole top (h = 0.5 m, d = 6 m, front): `6.52 m → 0.47 m` displacement; no change inside the flat floor; ground points on the wall pulled inward by up to `2.9 m` at 8 m |
-| **CPU ↔ GPU shader parity** (`Apple M1 Pro`, `643,996 px`, top-down unlit) | `MAE = 0.020/255`, `PSNR = 65.02 dB`, `SSIM = 0.99975` |
+| **Online sparse gain tracking** (24-frame shadow sweep) | Rear overlap MAE at final frame (`0.63×` shadow): static Frame-0 gain `22.22` → **online gain `9.43 / 255`** |
+| **Photometric field drift self-calib** (1°–1.5° bumped mounts) | Rotation error `1.696° → 0.489°`, overlap MAE `22.44 → 8.84 / 255`, SSIM `0.510 → 0.774` |
+| **Arc-length bowl UVs** (`steepness=0.35`, `r=9.0 m`) | Rim wall texel density `6.85 → 14.45 px/m` (**2.11×** higher surface resolution) |
+| **CPU ↔ GPU shader parity** (`Apple M1 Pro`, `643,996 px`, top-down unlit) | `float32`: `PSNR = 65.02 dB`, `SSIM = 0.99975`; `float16`: `PSNR = 46.25 dB`, `SSIM = 0.99900` |
 
 ![Blending Strategy Comparison](docs/images/experiments/blending_comparison.png)
 
@@ -75,10 +84,14 @@ Measured on **Apple M1 Pro** (`4 × 1920×1536` cameras, `1000×1000` LUT/BEV, `
 
 | Path | FPS | What Is Timed |
 |---|---:|---|
-| CPU 2D BEV (`render_bev.py`) | **58.94 FPS** | 4× `cv2.remap` + float32 blend |
-| CPU 3D Bowl Texture (`render_bowl.py`) | **47.38 FPS** | 4× `cv2.remap` + blend + polar clip |
-| GPU OpenGL static draw-only (`--static-only`) | **2,589.45 FPS** | Shader draw only (textures already resident) |
-| GPU OpenGL **upload + draw** (realistic) | **78.37 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
+| CPU 2D BEV (`render_bev.py`) | **60.41 FPS** | 4× `cv2.remap` + float32 blend |
+| CPU 3D Bowl Texture (`render_bowl.py`) | **46.39 FPS** | 4× `cv2.remap` + blend + polar clip |
+| CPU 3D Bowl + Online Gain | **16.34 FPS** | Sparse gain solve + per-frame gain multiply + remap |
+| CPU 3D Bowl Real-Time Multi-Band | **2.02 FPS** | 4× remap + 4-level Laplacian pyramid blend |
+| GPU OpenGL static draw-only (`--static-only`) | **2,379.83 FPS** | Shader draw only (textures already resident) |
+| GPU OpenGL **upload + draw** (realistic) | **70.60 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
+| GPU OpenGL PBO upload + draw (`--use-pbo`) | **65.04 FPS** | Double-buffered PBO upload + draw + `glFinish()` |
+| GPU OpenGL PBO + **online gain** (`--online-gain`) | **59.22 FPS** | PBO upload + `OnlineGainCompensator` → `uGain[4]` + draw |
 
 ---
 
@@ -168,7 +181,7 @@ If you use this codebase in academic research or teaching, please cite [`CITATIO
   author  = {Pai, Nick},
   title   = {Open-3D-Surround-View},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.4.0},
   url     = {https://github.com/nick8592/Open-3D-Surround-View},
   license = {MIT}
 }

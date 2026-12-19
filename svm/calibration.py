@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -289,4 +289,248 @@ def compute_plumbline_metrics(
         "max_px": float(np.max(err_arr)),
         "variance_px2": float(np.var(err_arr)),
         "undistorted_grid": grid,
+    }
+
+
+def _bilinear_sample(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Exact unquantized float64 bilinear interpolation (avoids cv2.remap 1/32-px snapping)."""
+    h, w = img.shape[:2]
+    uf = np.clip(u, 0.0, float(w - 1))
+    vf = np.clip(v, 0.0, float(h - 1))
+    x0 = np.floor(uf).astype(np.int32)
+    y0 = np.floor(vf).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    wx = uf - x0
+    wy = vf - y0
+    return (
+        (1.0 - wx) * (1.0 - wy) * img[y0, x0]
+        + wx * (1.0 - wy) * img[y0, x1]
+        + (1.0 - wx) * wy * img[y1, x0]
+        + wx * wy * img[y1, x1]
+    )
+
+
+def refine_extrinsics_photometric(
+    images: Mapping[str, np.ndarray],
+    initial_extrinsics: Mapping[str, Tuple[np.ndarray, np.ndarray]],
+    K: np.ndarray,
+    D: np.ndarray,
+    pts_3d_hw3: np.ndarray,
+    cameras: Optional[Sequence[str]] = None,
+    anchor_cam: Optional[str] = "Cam_Front",
+    optimize_translation: bool = False,
+    max_samples_per_pair: int = 500,
+    pose_prior_weight: float = 0.0,
+    max_nfev: int = 300,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Self-calibrate drifted camera extrinsics using Z=0 overlap texture alignment.
+
+    Runs coarse-to-fine (blurred -> sharp) Trust-Region Reflective optimization
+    minimizing intensity-normalized photometric residuals at high-gradient ground
+    points observed by adjacent camera pairs, without checkerboards. Uses
+    unquantized float64 bilinear sampling so finite-difference Jacobians remain smooth.
+
+    Args:
+        anchor_cam: Camera held fixed to anchor the vehicle frame gauge (or None
+            to optimize all cameras).
+        optimize_translation: If False (default), holds each camera's optical
+            center fixed and solves 3-DoF rotational mount drift, which avoids
+            planar depth-rotation ambiguity on narrow ground strips.
+    """
+    from svm.projection import project_world_to_camera
+
+    cam_list = list(cameras) if cameras is not None else list(initial_extrinsics.keys())
+    if len(cam_list) < 2:
+        return dict(initial_extrinsics)
+
+    raw_grays = {
+        cam: cv2.cvtColor(images[cam], cv2.COLOR_BGR2GRAY).astype(np.float64)
+        for cam in cam_list
+    }
+    coarse_grays = {cam: cv2.GaussianBlur(g, (0, 0), 2.5) for cam, g in raw_grays.items()}
+    fine_grays = {cam: cv2.GaussianBlur(g, (0, 0), 0.8) for cam, g in raw_grays.items()}
+
+    # Pre-project ground points to locate textured overlap correspondences
+    proj_masks = {}
+    gx_by_cam = {}
+    for cam in cam_list:
+        r0, t0 = initial_extrinsics[cam]
+        ih, iw = fine_grays[cam].shape[:2]
+        mx, my, valid = project_world_to_camera(pts_3d_hw3, K, D, r0, t0, iw, ih)
+        warped = cv2.remap(
+            fine_grays[cam].astype(np.float32), mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT
+        )
+        sx = cv2.Sobel(warped, cv2.CV_32F, 1, 0, ksize=3)
+        sy = cv2.Sobel(warped, cv2.CV_32F, 0, 1, ksize=3)
+        gmag = np.hypot(sx, sy)
+        valid_inner = cv2.erode(valid.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        proj_masks[cam] = valid_inner
+        gx_by_cam[cam] = (warped, gmag)
+
+    pair_pts: List[Tuple[int, int, np.ndarray, float]] = []
+    for i in range(len(cam_list)):
+        ci = cam_list[i]
+        for j in range(i + 1, len(cam_list)):
+            cj = cam_list[j]
+            ov = proj_masks[ci] & proj_masks[cj]
+            if int(np.count_nonzero(ov)) < 50:
+                continue
+            score = np.minimum(gx_by_cam[ci][1], gx_by_cam[cj][1])
+            ys, xs = np.nonzero(ov & (score > 4.0))
+            if len(ys) < 40:
+                ys, xs = np.nonzero(ov)
+            if len(ys) > max_samples_per_pair:
+                idx = np.linspace(0, len(ys) - 1, max_samples_per_pair, dtype=np.int64)
+                ys, xs = ys[idx], xs[idx]
+
+            pts = pts_3d_hw3[ys, xs].reshape(-1, 1, 3).astype(np.float64)
+            mi = max(float(np.mean(gx_by_cam[ci][0][ys, xs])), 1.0)
+            mj = max(float(np.mean(gx_by_cam[cj][0][ys, xs])), 1.0)
+            pair_scale = mj / mi
+            pair_pts.append((i, j, pts, pair_scale))
+
+    if not pair_pts:
+        return dict(initial_extrinsics)
+
+    opt_indices = [idx for idx, c in enumerate(cam_list) if c != anchor_cam]
+    if not opt_indices:
+        return dict(initial_extrinsics)
+
+    fixed_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    R0_by_idx: Dict[int, np.ndarray] = {}
+    C0_by_idx: Dict[int, np.ndarray] = {}
+    for idx, c in enumerate(cam_list):
+        r0 = np.asarray(initial_extrinsics[c][0], dtype=np.float64).reshape(3, 1)
+        t0 = np.asarray(initial_extrinsics[c][1], dtype=np.float64).reshape(3, 1)
+        fixed_poses[idx] = (r0, t0)
+        R0, _ = cv2.Rodrigues(r0)
+        R0_by_idx[idx] = R0
+        C0_by_idx[idx] = (-R0.T @ t0).reshape(3, 1)
+
+    dof = 6 if optimize_translation else 3
+    if optimize_translation:
+        x0_list = []
+        for idx in opt_indices:
+            r0, t0 = fixed_poses[idx]
+            x0_list.extend(r0.ravel().tolist())
+            x0_list.extend(t0.ravel().tolist())
+        x_curr = np.asarray(x0_list, dtype=np.float64)
+    else:
+        x_curr = np.zeros(len(opt_indices) * 3, dtype=np.float64)
+    x0 = x_curr.copy()
+
+    def _unpack(params: np.ndarray) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
+        poses = dict(fixed_poses)
+        for k, cam_idx in enumerate(opt_indices):
+            off = k * dof
+            if optimize_translation:
+                poses[cam_idx] = (
+                    params[off : off + 3].reshape(3, 1),
+                    params[off + 3 : off + 6].reshape(3, 1),
+                )
+            else:
+                dR, _ = cv2.Rodrigues(params[off : off + 3].reshape(3, 1))
+                R = dR @ R0_by_idx[cam_idx]
+                rvec, _ = cv2.Rodrigues(R)
+                tvec = (-R @ C0_by_idx[cam_idx]).reshape(3, 1)
+                poses[cam_idx] = (rvec, tvec)
+        return poses
+
+    for active_grays, nfev_budget in ((coarse_grays, max_nfev // 2), (fine_grays, max_nfev)):
+        def _residuals(params: np.ndarray) -> np.ndarray:
+            poses = _unpack(params)
+            res_parts = []
+            for i, j, pts_3d, pair_scale in pair_pts:
+                ri, ti = poses[i]
+                rj, tj = poses[j]
+                pi, _ = cv2.fisheye.projectPoints(pts_3d, ri, ti, K, D)
+                pj, _ = cv2.fisheye.projectPoints(pts_3d, rj, tj, K, D)
+                pi2 = pi.reshape(-1, 2)
+                pj2 = pj.reshape(-1, 2)
+                vi = _bilinear_sample(active_grays[cam_list[i]], pi2[:, 0], pi2[:, 1])
+                vj = _bilinear_sample(active_grays[cam_list[j]], pj2[:, 0], pj2[:, 1])
+                res_parts.append(vi * pair_scale - vj)
+
+            if pose_prior_weight > 0.0:
+                res_parts.append((params - x0) * (pose_prior_weight * 255.0))
+            return np.concatenate(res_parts)
+
+        sol = least_squares(
+            _residuals, x_curr, method="trf", loss="huber", f_scale=12.0,
+            max_nfev=max(40, nfev_budget), diff_step=1e-4,
+        )
+        x_curr = sol.x
+
+    final_poses = _unpack(x_curr)
+    return {cam_list[idx]: final_poses[idx] for idx in range(len(cam_list))}
+
+
+def validate_eol_calibration(
+    K: np.ndarray,
+    extrinsics: Mapping[str, Tuple[np.ndarray, np.ndarray]],
+    reproj_metrics: Mapping[str, Mapping[str, object]],
+    intrinsic_rms_px: Optional[float] = None,
+    max_intrinsic_rms_px: float = 0.75,
+    max_extrinsic_reproj_px: float = 1.0,
+    min_cam_height_m: float = 0.30,
+    max_cam_height_m: float = 2.50,
+    expected_yaw_deg: Optional[Mapping[str, float]] = None,
+    max_yaw_dev_deg: float = 15.0,
+) -> Dict[str, object]:
+    """Validate automotive End-of-Line (EOL) factory calibration tolerance gates."""
+    default_yaws = {
+        "Cam_Front": 0.0,
+        "Cam_Left": 90.0,
+        "Cam_Back": 180.0,
+        "Cam_Right": -90.0,
+    }
+    yaw_targets = expected_yaw_deg or default_yaws
+    failures: List[str] = []
+    cam_checks: Dict[str, Dict[str, object]] = {}
+
+    if intrinsic_rms_px is not None and intrinsic_rms_px > max_intrinsic_rms_px:
+        failures.append(
+            f"Intrinsic RMS {intrinsic_rms_px:.4f} px exceeds limit {max_intrinsic_rms_px:.4f} px"
+        )
+
+    for cam, (rvec, tvec) in extrinsics.items():
+        pos = camera_position_world(rvec, tvec)
+        yaw, pitch, roll = pose_to_vehicle_euler(rvec)
+        rep = reproj_metrics.get(cam, {})
+        mean_px = rep.get("mean_px")
+
+        cam_ok = True
+        reasons = []
+        if not (min_cam_height_m <= pos[2] <= max_cam_height_m):
+            cam_ok = False
+            reasons.append(f"Z={pos[2]:.3f}m outside [{min_cam_height_m}, {max_cam_height_m}]m")
+        if mean_px is None or float(mean_px) > max_extrinsic_reproj_px:
+            cam_ok = False
+            reasons.append(f"reproj={mean_px} > {max_extrinsic_reproj_px}px")
+        if cam in yaw_targets:
+            dyaw = abs((yaw - yaw_targets[cam] + 180.0) % 360.0 - 180.0)
+            if dyaw > max_yaw_dev_deg:
+                cam_ok = False
+                reasons.append(f"yaw dev {dyaw:.2f}deg > {max_yaw_dev_deg}deg")
+        if not (5.0 <= pitch <= 75.0):
+            cam_ok = False
+            reasons.append(f"pitch={pitch:.2f}deg outside [5, 75]deg")
+
+        if not cam_ok:
+            failures.append(f"{cam}: " + "; ".join(reasons))
+        cam_checks[cam] = {
+            "passed": cam_ok,
+            "position_m": [float(v) for v in pos],
+            "euler_zyx_deg": {"yaw": yaw, "pitch": pitch, "roll": roll},
+            "reproj_mean_px": mean_px,
+            "reasons": reasons,
+        }
+
+    return {
+        "passed": len(failures) == 0,
+        "intrinsic_rms_px": intrinsic_rms_px,
+        "aspect_fx_fy": float(K[0, 0] / K[1, 1]) if abs(K[1, 1]) > 1e-9 else None,
+        "cameras": cam_checks,
+        "failures": failures,
     }
