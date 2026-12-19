@@ -31,6 +31,10 @@ BLEND_MODE=""
 GAIN_COMP=0
 GAIN_COMP_PER_CHANNEL=0
 REFINE_EXTRINSIC=0
+EOL_CHECK=0
+UV_MODE=""
+LUT_PRECISION=""
+GPU_EXTRA_ARGS=()
 
 SKIP_CAPTURE=0
 SKIP_CALIBRATION=0
@@ -87,6 +91,14 @@ General options:
   --gain-comp                     Enable least-squares exposure gain compensation
   --gain-comp-per-channel         Enable per-channel BGR gain compensation
   --refine-extrinsic              Refine camera extrinsics on raw fisheye image plane
+  --eol-check                     Enforce End-of-Line calibration tolerance gates
+  --uv-mode <mode>                planar_xy | arc_length (3D bowl UV parameterization)
+  --lut-precision <dtype>         float32 | float16 (GPU LUT binary format)
+  --online-gain                   Adapt gains per frame in real-time GPU render
+  --use-pbo                       Use double-buffered PBO upload in GPU render
+  --view-mode <mode>              orbit | chase | topdown | split (GPU render)
+  --show-car                      Render 3D vehicle proxy in GPU render
+  --steer-deg <deg>               Render Ackermann trajectory overlay in GPU render
   --with-eval                     Run intrinsic, extrinsic, and BEV evaluation scripts
   --with-gpu-render               Also execute render_bowl_opengl.py after export
 
@@ -122,6 +134,14 @@ while [[ $# -gt 0 ]]; do
         --gain-comp)                GAIN_COMP=1;                 shift ;;
         --gain-comp-per-channel)    GAIN_COMP_PER_CHANNEL=1;     shift ;;
         --refine-extrinsic)         REFINE_EXTRINSIC=1;          shift ;;
+        --eol-check)                EOL_CHECK=1;                 shift ;;
+        --uv-mode)                  require_arg "$1" "${2:-}"; UV_MODE="$2";          shift 2 ;;
+        --lut-precision)            require_arg "$1" "${2:-}"; LUT_PRECISION="$2";    shift 2 ;;
+        --online-gain)              GPU_EXTRA_ARGS+=(--online-gain); shift ;;
+        --use-pbo)                  GPU_EXTRA_ARGS+=(--use-pbo);     shift ;;
+        --view-mode)                require_arg "$1" "${2:-}"; GPU_EXTRA_ARGS+=(--view-mode "$2"); shift 2 ;;
+        --show-car)                 GPU_EXTRA_ARGS+=(--show-car);    shift ;;
+        --steer-deg)                require_arg "$1" "${2:-}"; GPU_EXTRA_ARGS+=(--steer-deg "$2"); shift 2 ;;
         --with-eval)                WITH_EVAL=1;                 shift ;;
         --with-gpu-render)          WITH_GPU_RENDER=1;           shift ;;
         --skip-capture)             SKIP_CAPTURE=1;              shift ;;
@@ -162,6 +182,23 @@ fi
 EXTR_ARGS=("${DATA_ARGS[@]+"${DATA_ARGS[@]}"}")
 if [[ "$REFINE_EXTRINSIC" -eq 1 ]]; then
     EXTR_ARGS+=(--refine)
+fi
+
+EXTR_EVAL_ARGS=("${DATA_ARGS[@]+"${DATA_ARGS[@]}"}")
+if [[ "$EOL_CHECK" -eq 1 ]]; then
+    EXTR_EVAL_ARGS+=(--eol-check)
+fi
+
+BOWL_UV_ARGS=("${DATA_ARGS[@]+"${DATA_ARGS[@]}"}")
+BOWL_STITCH_ARGS=("${STITCH_ARGS[@]+"${STITCH_ARGS[@]}"}")
+if [[ -n "$UV_MODE" ]]; then
+    BOWL_UV_ARGS+=(--uv-mode "$UV_MODE")
+    BOWL_STITCH_ARGS+=(--uv-mode "$UV_MODE")
+fi
+
+GPU_EXPORT_ARGS=("${DATA_ARGS[@]+"${DATA_ARGS[@]}"}")
+if [[ -n "$LUT_PRECISION" ]]; then
+    GPU_EXPORT_ARGS+=(--lut-precision "$LUT_PRECISION")
 fi
 
 echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -214,7 +251,7 @@ else
     else
         run_py pipeline/calibration/calibrate_extrinsic.py "${EXTR_ARGS[@]+"${EXTR_ARGS[@]}"}"
         if [[ "$WITH_EVAL" -eq 1 ]]; then
-            run_py pipeline/calibration/evaluate_extrinsic.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}"
+            run_py pipeline/calibration/evaluate_extrinsic.py "${EXTR_EVAL_ARGS[@]+"${EXTR_EVAL_ARGS[@]}"}"
         fi
     fi
 fi
@@ -247,12 +284,12 @@ else
     if [[ "$SKIP_BOWL_BUILD" -eq 1 ]]; then
         log_skip "build_bowl.py (--skip-bowl-build)"
     else
-        run_py pipeline/bowl_3d/build_bowl.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}"
+        run_py pipeline/bowl_3d/build_bowl.py "${BOWL_UV_ARGS[@]+"${BOWL_UV_ARGS[@]}"}"
     fi
     if [[ "$SKIP_BOWL_STITCH" -eq 1 ]]; then
         log_skip "stitching_bowl.py (--skip-bowl-stitch)"
     else
-        run_py pipeline/bowl_3d/stitching_bowl.py "${STITCH_ARGS[@]+"${STITCH_ARGS[@]}"}"
+        run_py pipeline/bowl_3d/stitching_bowl.py "${BOWL_STITCH_ARGS[@]+"${BOWL_STITCH_ARGS[@]}"}"
     fi
     if [[ "$SKIP_BOWL_RENDER" -eq 1 ]]; then
         log_skip "render_bowl.py (--skip-bowl-render)"
@@ -266,12 +303,12 @@ log_stage "Stage 5 / 5 — GPU Asset Export"
 if [[ "$SKIP_GPU" -eq 1 ]]; then
     log_skip "GPU export stage skipped (--skip-gpu)"
 else
-    run_py pipeline/gpu_render/export_gpu_assets.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}"
+    run_py pipeline/gpu_render/export_gpu_assets.py "${GPU_EXPORT_ARGS[@]+"${GPU_EXPORT_ARGS[@]}"}"
     if [[ "$WITH_GPU_RENDER" -eq 1 ]]; then
         if [[ -z "${DISPLAY:-}" ]] && command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -s "-screen 0 1280x720x24" python3 pipeline/gpu_render/render_bowl_opengl.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}"
+            xvfb-run -s "-screen 0 1280x720x24" python3 pipeline/gpu_render/render_bowl_opengl.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}" "${GPU_EXTRA_ARGS[@]+"${GPU_EXTRA_ARGS[@]}"}"
         else
-            run_py pipeline/gpu_render/render_bowl_opengl.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}"
+            run_py pipeline/gpu_render/render_bowl_opengl.py "${DATA_ARGS[@]+"${DATA_ARGS[@]}"}" "${GPU_EXTRA_ARGS[@]+"${GPU_EXTRA_ARGS[@]}"}"
         fi
     fi
 fi
