@@ -36,7 +36,9 @@ def render_bowl(
                 f"Missing LUT for {cam}: {lut_path}. Run stitching_bowl.py first."
             )
         raw = load_lut(lut_path)
-        w3 = np.stack([raw["weight"]] * 3, axis=-1).astype(np.float32)
+        # Fold the stitching-time BGR gain into a 3-channel weight so gain
+        # compensation is applied on every real-time frame at zero extra cost.
+        w3 = (raw["weight"][..., np.newaxis] * raw["gain"].reshape(1, 1, 3)).astype(np.float32)
         luts[cam] = {"map_x": raw["map_x"], "map_y": raw["map_y"], "weight": w3}
 
     frames = load_camera_images(images_dir, config.CAMERA_NAMES)
@@ -44,7 +46,9 @@ def render_bowl(
         missing = [c for c in config.CAMERA_NAMES if c not in frames]
         raise FileNotFoundError(f"Missing camera images in {images_dir}: {missing}")
 
-    X, Y = make_bev_grid(config.BEV_WIDTH, config.BEV_HEIGHT, config.X_RANGE, config.Y_RANGE)
+    X, Y = make_bev_grid(
+        config.BOWL_TEX_WIDTH, config.BOWL_TEX_HEIGHT, config.BOWL_X_RANGE, config.BOWL_Y_RANGE
+    )
     r_abs = np.sqrt(X * X + Y * Y)
     clip_mask = r_abs > config.BOWL_CLIP_RADIUS
 
@@ -54,7 +58,7 @@ def render_bowl(
         composed = compose_from_luts(frames, luts, cameras=config.CAMERA_NAMES, return_alpha=False)
         if config.DRAW_CAR_MASK:
             composed = draw_car_overlay(
-                composed, config.CAR_LENGTH, config.CAR_WIDTH, config.PIXELS_PER_METER
+                composed, config.CAR_LENGTH, config.CAR_WIDTH, config.BOWL_PIXELS_PER_METER
             )
         final_bgra = cv2.cvtColor(composed, cv2.COLOR_BGR2BGRA)
         final_bgra[clip_mask] = (0, 0, 0, 0)
@@ -64,7 +68,7 @@ def render_bowl(
     output_path = os.path.join(paths.bowl_dir, "realtime_demo_bowl.png")
     cv2.imwrite(output_path, final_bgra)
     print(
-        f"CPU 3D bowl texture ({config.BEV_WIDTH}x{config.BEV_HEIGHT}): "
+        f"CPU 3D bowl texture ({config.BOWL_TEX_WIDTH}x{config.BOWL_TEX_HEIGHT}): "
         f"{num_frames} frames in {elapsed:.3f}s ({fps:.2f} FPS)"
     )
     print(f"Saved -> {output_path}")

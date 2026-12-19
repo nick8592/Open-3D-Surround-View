@@ -91,6 +91,7 @@ def stitch_bev(
             mask_mode=active_mask,
             blend_mode=lut_blend_mode,
             seam_feather_deg=config.SEAM_FEATHER_DEG,
+            seam_angle_deg=config.SEAM_ANGLE_DEG,
         )
         warped = cv2.remap(
             img,
@@ -137,6 +138,8 @@ def stitch_bev(
     if not raw_luts:
         raise RuntimeError("No cameras were processed; cannot build 2D BEV.")
 
+    unscaled_warps = dict(warped_frames)
+    gains = None
     if gain_comp:
         gains = solve_gain_compensation(
             warped_frames,
@@ -166,6 +169,7 @@ def stitch_bev(
             weight=lut["weight"],
             valid_mask=lut["valid_mask"],
             image_size=tuple(int(v) for v in lut["image_size"]),
+            gain=gains.get(cam) if gains else None,
         )
         print(f"  Saved LUT -> {lut_path}")
 
@@ -181,8 +185,12 @@ def stitch_bev(
     else:
         acc = np.zeros((config.BEV_HEIGHT, config.BEV_WIDTH, 3), dtype=np.float32)
         for cam, lut in norm_luts.items():
-            acc += warped_frames[cam].astype(np.float32) * lut["weight"][..., np.newaxis]
-        bev_img = np.clip(acc, 0.0, 255.0).astype(np.uint8)
+            # Same arithmetic as the real-time CPU/GPU path: float gain, round once
+            src = unscaled_warps[cam].astype(np.float32)
+            if gains:
+                src = src * np.asarray(gains[cam], dtype=np.float32).reshape(1, 1, 3)
+            acc += src * lut["weight"][..., np.newaxis]
+        bev_img = np.clip(np.rint(acc), 0.0, 255.0).astype(np.uint8)
     if config.DRAW_CAR_MASK:
         bev_img = draw_car_overlay(
             bev_img, config.CAR_LENGTH, config.CAR_WIDTH, config.PIXELS_PER_METER

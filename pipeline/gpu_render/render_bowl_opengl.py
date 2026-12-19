@@ -108,6 +108,7 @@ from OpenGL.GL import (
     glTexParameteri,
     glTexSubImage2D,
     glUniform1i,
+    glUniform3f,
     glUniformMatrix4fv,
     glUseProgram,
     glVertexAttribPointer,
@@ -208,6 +209,10 @@ def render_gpu_bowl(
     lut_w = int(meta["lut_width"])
     lut_h = int(meta["lut_height"])
     resolved_images_dir = os.path.abspath(images_dir or meta["images_dir"])
+    bowl_x_range = meta.get("bowl_x_range", [-5.0, 5.0])
+    bowl_y_range = meta.get("bowl_y_range", [-5.0, 5.0])
+    bowl_radius = float(meta.get("bowl_max_radius", 4.8))
+    gains_rgb = meta.get("camera_gains_rgb", {})
 
     if not glfw.init():
         raise RuntimeError("Failed to initialize GLFW")
@@ -333,6 +338,9 @@ def render_gpu_bowl(
             glUniform1i(glGetUniformLocation(program, name), unit)
 
         glUniform1i(glGetUniformLocation(program, "uEnableLighting"), 0 if unlit else 1)
+        for gi, short in enumerate(("Front", "Back", "Left", "Right")):
+            g = gains_rgb.get(short, [1.0, 1.0, 1.0])
+            glUniform3f(glGetUniformLocation(program, f"uGain[{gi}]"), *[float(v) for v in g])
         model_loc = glGetUniformLocation(program, "model")
         view_loc = glGetUniformLocation(program, "view")
         proj_loc = glGetUniformLocation(program, "projection")
@@ -375,17 +383,22 @@ def render_gpu_bowl(
             if top_down:
                 # Align vehicle +X (forward) to screen up and +Y (left) to screen left
                 model = glm.rotate(glm.mat4(1.0), glm.radians(90.0), glm.vec3(0.0, 0.0, 1.0))
-                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, 0.0, -12.0))
-                aspect = fb_w / float(fb_h)
-                half_h = 5.0
-                projection = glm.ortho(-half_h * aspect, half_h * aspect, -half_h, half_h, 0.1, 100.0)
+                # Ortho extents match the bowl texture grid exactly (screen up = +X,
+                # screen left = +Y), so the top-down render is pixel-aligned with
+                # bowl_texture.png when rendered at the LUT resolution.
+                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, 0.0, -100.0))
+                half_x = 0.5 * (bowl_x_range[1] - bowl_x_range[0])
+                half_y = 0.5 * (bowl_y_range[1] - bowl_y_range[0])
+                projection = glm.ortho(-half_y, half_y, -half_x, half_x, 0.1, 400.0)
             else:
                 model = glm.mat4(1.0)
                 model = glm.rotate(model, glm.radians(-62.0), glm.vec3(1.0, 0.0, 0.0))
                 spin_angle = 30.0 + (frame_idx * 0.25)
                 model = glm.rotate(model, glm.radians(spin_angle), glm.vec3(0.0, 0.0, 1.0))
-                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, -0.5, -13.5))
-                projection = glm.perspective(glm.radians(48.0), fb_w / float(fb_h), 0.1, 100.0)
+                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, -0.5, -2.8 * bowl_radius))
+                projection = glm.perspective(
+                    glm.radians(48.0), fb_w / float(fb_h), 0.1, 10.0 * bowl_radius + 100.0
+                )
 
             glUniformMatrix4fv(model_loc, 1, GL_FALSE, glm.value_ptr(model))
             glUniformMatrix4fv(view_loc, 1, GL_FALSE, glm.value_ptr(view))

@@ -232,3 +232,47 @@ def get_pad_3d_points(
     objp[:, 0] = x.ravel()
     objp[:, 1] = y.ravel()
     return objp, (pattern_w, pattern_h)
+
+
+def ray_surface_intersection(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    surface_z,
+    t_max: float = 100.0,
+    num_samples: int = 20000,
+    max_radius: float | None = None,
+) -> np.ndarray | None:
+    """First intersection of the ray ``origin + t * direction`` (t > 0) with ``z = surface_z(x, y)``.
+
+    Dense sampling brackets the first sign change of ``ray_z - surface_z``, then
+    bisection refines it. Returns the 3D hit point, or ``None`` if the ray never
+    reaches the surface within ``t_max`` (or beyond ``max_radius`` from the origin
+    of the vehicle frame, i.e. outside the rendered mesh).
+    """
+    o = np.asarray(origin, dtype=np.float64).reshape(3)
+    d = np.asarray(direction, dtype=np.float64).reshape(3)
+    d = d / np.linalg.norm(d)
+
+    def f(t):
+        p = o[None, :] + np.asarray(t, dtype=np.float64).reshape(-1, 1) * d[None, :]
+        return p[:, 2] - surface_z(p[:, 0], p[:, 1]), p
+
+    ts = np.linspace(1e-6, t_max, num_samples)
+    vals, pts = f(ts)
+    if vals[0] < 0.0:
+        return None  # origin already below the surface
+    crossing = np.nonzero(vals <= 0.0)[0]
+    if crossing.size == 0:
+        return None
+    k = int(crossing[0])
+    lo, hi = ts[k - 1], ts[k]
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if f(mid)[0][0] > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    hit = o + hi * d
+    if max_radius is not None and float(np.hypot(hit[0], hit[1])) > max_radius:
+        return None
+    return hit

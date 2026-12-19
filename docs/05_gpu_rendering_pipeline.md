@@ -35,7 +35,9 @@ Uses an explicit headless offscreen **Framebuffer Object (FBO)** for determinist
 
 1. **Non-premultiplied alpha output:** Dividing weighted color sum by `totalW` outputs non-premultiplied RGB compatible with `glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)`, eliminating double-premultiplied dark rim halos.
 2. **Consistent lighting frame:** Overhead light direction `vec3(0, 0, 1)` is transformed into the same model space as vertex normals (`mat3(model)` vs. `transpose(inverse(mat3(model)))`), with energy-conserving weights `ambient(0.75) + diffuse(0.25) = 1.0`.
-3. **Unlit parity mode (`--unlit`):** Sets `uEnableLighting = 0` for exact photometric verification against CPU output (**56.86 dB PSNR / 0.99910 SSIM**).
+3. **Unlit parity mode (`--unlit`):** Sets `uEnableLighting = 0` for photometric verification against CPU output (**65.02 dB PSNR / 0.99975 SSIM**, top-down orthographic). Because that view projects Z away, the check covers the shader's LUT sampling, gains and blending, not the 3D geometry or perspective view.
+4. **Per-camera gains (`uGain[4]`):** `export_gpu_assets.py` writes the stitching-time gains to `meta.json` (`camera_gains_rgb`, converted from BGR); the fragment shader multiplies each sampled camera colour by its gain, matching the CPU real-time path.
+5. **Bowl extents from metadata:** the top-down orthographic projection uses `bowl_x_range` / `bowl_y_range` from `meta.json`, and the perspective camera distance scales with `bowl_max_radius`.
 
 ---
 
@@ -47,12 +49,12 @@ Measured on **Apple M1 Pro** (macOS `Darwin 27.3.0`, OpenGL `4.1 Metal - 91.7`, 
 
 | Execution Path | Frames | Measured FPS | What Is Timed |
 |---|---:|---:|---|
-| CPU 2D BEV (`render_bev.py`) | 30 | **60.39 FPS** | 4× `cv2.remap` + float32 blend |
-| CPU 3D Bowl Texture (`render_bowl.py`) | 30 | **46.40 FPS** | 4× `cv2.remap` + blend + polar clip |
-| GPU OpenGL static draw-only (`--static-only`) | 60 | **3,417.68 FPS** | Shader draw only (textures resident in VRAM) |
-| GPU OpenGL **upload + draw** (realistic) | 60 | **75.72 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
+| CPU 2D BEV (`render_bev.py`) | 30 | **58.94 FPS** | 4× `cv2.remap` + float32 blend |
+| CPU 3D Bowl Texture (`render_bowl.py`) | 30 | **47.38 FPS** | 4× `cv2.remap` + blend + polar clip |
+| GPU OpenGL static draw-only (`--static-only`) | 60 | **2,589.45 FPS** | Shader draw only (textures resident in VRAM) |
+| GPU OpenGL **upload + draw** (realistic) | 60 | **78.37 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
 
-Notice the ~45× gap between static draw-only and realistic per-frame camera upload! In embedded automotive ECUs, **zero-copy DMA/EGLImage/Vulkan external memory imports** eliminate the CPU→GPU upload bottleneck and approach the draw-only bound.
+Notice the ~33× gap between static draw-only and realistic per-frame camera upload. (The draw-only figure times only ~20 ms of work and varies by roughly ±30% between runs; treat it as an order of magnitude.) In embedded automotive ECUs, **zero-copy DMA/EGLImage/Vulkan external memory imports** eliminate the CPU→GPU upload bottleneck and approach the draw-only bound.
 
 Reproduce locally:
 ```bash

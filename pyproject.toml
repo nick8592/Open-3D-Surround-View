@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-3d-surround-view"
-version = "0.2.0"
+version = "0.3.0"
 description = "End-to-end fisheye calibration, 2D BEV, 3D bowl, and OpenGL surround-view pipeline for research and learning."
 readme = "README.md"
 license = { file = "LICENSE" }

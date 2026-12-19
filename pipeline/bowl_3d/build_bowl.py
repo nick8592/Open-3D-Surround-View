@@ -32,8 +32,8 @@ def build_and_save(data_dir: str | None = None) -> str:
         flat_rect_y=config.BOWL_FLAT_RECT_Y,
         flat_margin=config.BOWL_FLAT_MARGIN,
         steepness=config.BOWL_STEEPNESS,
-        x_range=config.X_RANGE,
-        y_range=config.Y_RANGE,
+        x_range=config.BOWL_X_RANGE,
+        y_range=config.BOWL_Y_RANGE,
     )
 
     write_obj(

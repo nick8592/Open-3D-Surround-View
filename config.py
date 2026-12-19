@@ -53,22 +53,39 @@ CAR_LENGTH = 4.8  # Meters along X (forward)
 CAR_WIDTH = 1.9   # Meters along Y (left/right)
 DRAW_CAR_MASK = False
 
-# 3D Bowl Geometry Parameters (shared by build_bowl.py and stitching_bowl.py)
+# 3D Bowl Geometry Parameters (shared by build_bowl.py, stitching_bowl.py and GPU export)
+# The bowl uses its OWN texture grid, larger than the 2D BEV, so the wall has room
+# to rise. (v0.2 reused the +/-5 m BEV grid: the wall barely rose on the axes
+# and stayed flat on the diagonals.)
 # Rounded-rectangle flat ground region around the vehicle:
 #   dx = max(|X| - BOWL_FLAT_RECT_X, 0), dy = max(|Y| - BOWL_FLAT_RECT_Y, 0)
 #   r  = sqrt(dx^2 + dy^2)
 #   z  = 0 if r <= BOWL_FLAT_MARGIN else BOWL_STEEPNESS * (r - BOWL_FLAT_MARGIN)^2
-BOWL_MAX_RADIUS = 4.8    # Outer radius of the generated polar bowl mesh (meters)
-BOWL_CLIP_RADIUS = 4.9   # Alpha clip radius for 2D bowl texture preview (meters)
-BOWL_NUM_RINGS = 40      # Radial tessellation count
-BOWL_NUM_SLICES = 80     # Angular tessellation count
-BOWL_FLAT_RECT_X = 2.5   # Half-length (along forward X) of inner flat rectangle (meters)
-BOWL_FLAT_RECT_Y = 2.5   # Half-width  (along lateral Y) of inner flat rectangle (meters)
+# Defaults keep the vehicle and all four calibration pads on the flat floor
+# (front pad reaches X = 4.25 m, side pads reach |Y| = 2.75 m) and rise to a
+# 3-5 m wall at the mesh rim.
+BOWL_X_RANGE = (-10.0, 10.0)  # Meters covered by the bowl texture/LUT (forward axis)
+BOWL_Y_RANGE = (-10.0, 10.0)  # Meters covered by the bowl texture/LUT (lateral axis)
+BOWL_PIXELS_PER_METER = 50    # Bowl texture resolution (keeps a 1000x1000 LUT)
+BOWL_TEX_WIDTH = int(round((BOWL_Y_RANGE[1] - BOWL_Y_RANGE[0]) * BOWL_PIXELS_PER_METER))
+BOWL_TEX_HEIGHT = int(round((BOWL_X_RANGE[1] - BOWL_X_RANGE[0]) * BOWL_PIXELS_PER_METER))
+BOWL_MAX_RADIUS = 9.5    # Outer radius of the generated polar bowl mesh (meters)
+BOWL_CLIP_RADIUS = 9.6   # Alpha clip radius for 2D bowl texture preview (meters)
+BOWL_NUM_RINGS = 60      # Radial tessellation count
+BOWL_NUM_SLICES = 120    # Angular tessellation count
+BOWL_FLAT_RECT_X = 3.0   # Half-length (along forward X) of inner flat rectangle (meters)
+BOWL_FLAT_RECT_Y = 1.5   # Half-width  (along lateral Y) of inner flat rectangle (meters)
 BOWL_FLAT_MARGIN = 1.5   # Additional flat radial margin before parabolic rise (meters)
-BOWL_STEEPNESS = 0.5     # Parabolic coefficient (m^-1) controlling wall steepness
+BOWL_STEEPNESS = 0.12    # Parabolic coefficient (m^-1) controlling wall steepness
 
 # Projection Mask & Blending Tuning
 MASK_RADIUS_SCALE = 1.05   # > 1.0 keeps more pixels near lens boundary
 MASK_MODE = "elliptical"   # "elliptical" (matches stretched aspect ratio) or "circular"
 BLEND_MODE = "radial"      # "radial" (1 - r^2) or "seam_feather" (angular seam band)
 SEAM_FEATHER_DEG = 15.0    # Half-width of angular feather band when BLEND_MODE == "seam_feather"
+# Seam direction for "seam_feather", measured from +X (forward). Seams point at
+# the vehicle corners, so the default is derived from the car footprint
+# (atan2(1.9/2, 4.8/2) = 21.6 deg) rather than a fixed 45 deg.
+import math as _math
+
+SEAM_ANGLE_DEG = _math.degrees(_math.atan2(CAR_WIDTH / 2.0, CAR_LENGTH / 2.0))

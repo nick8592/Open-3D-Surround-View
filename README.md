@@ -4,7 +4,8 @@ An open-source, end-to-end Python and OpenGL 3.3 Core pipeline for **equidistant
 
 - **Works with or without Blender:** includes a pure-Python analytical equidistant fisheye simulator (`svm/synthetic.py`) with exact ground-truth $(\mathbf{K}, \mathbf{D}, \mathbf{r}_k, \mathbf{t}_k)$ so students and researchers can run the entire calibration, ablation, and evaluation suite on any laptop or CI runner.
 - **Shared mathematical core (`svm/`):** thin CLI scripts in `pipeline/` call pure, unit-tested functions so geometry, projection, metrics, and asset I/O never drift out of sync.
-- **Verified CPU ↔ GPU parity:** orthographic unlit OpenGL 3.3 Core rendering matches the CPU reference texture to **56.86 dB PSNR / 0.99910 SSIM** (`MAE = 0.133/255`).
+- **CPU ↔ GPU shader parity:** an orthographic, unlit, top-down OpenGL 3.3 Core render matches the CPU bowl texture to **65.02 dB PSNR / 0.99975 SSIM** (`MAE = 0.020/255`). This checks LUT sampling, gains and blending in the shader; the top-down view projects Z away, so it does not validate the 3D surface or the perspective view.
+- **v0.3 corrections:** the bowl defaults, the parallax and blending experiments, and the refinement statistics were redesigned after review. See [`CHANGELOG.md`](CHANGELOG.md) and the note at the top of [`docs/06`](docs/06_experiments_and_ablations.md); v0.2 headline numbers for those experiments are withdrawn.
 
 ---
 
@@ -61,10 +62,11 @@ See [`docs/06_experiments_and_ablations.md`](docs/06_experiments_and_ablations.m
 | Experiment | Key Result |
 |---|---|
 | **Two-stage synthetic calibration** (`960×720`, 15 views) | Intrinsic RMS `0.190 px`, plumb-line `0.057 px`; Extrinsic `1.01–3.84 mm` / `0.089–0.138°` |
-| **SQPNP vs. Fisheye TRF refinement** (`σ = 2.0 px`, 30×4 trials) | Translation error reduced `15.41 mm → 13.77 mm` (**−10.6%**) |
-| **Gain & white-balance compensation** (`0.74×–1.32×` + BGR drift) | Overlap MAE reduced `31.23 → 7.60 / 255` (**−75.7%**), SSIM `0.815 → 0.901` |
-| **3D Bowl vs. Flat 2D BEV parallax** (`h_obj=0.5 m`, `h_cam=1.25 m`) | Radial displacement reduced `1.64 m → 0.74 m` (**−54.9%**) |
-| **CPU ↔ GPU parity** (`Apple M1 Pro`, `596,071 px`) | `MAE = 0.133/255`, `PSNR = 56.86 dB`, `SSIM = 0.99910` |
+| **SQPNP vs. Fisheye TRF refinement** (30×4 paired trials per σ) | Small but significant at σ = 2.0 px (`15.41 → 13.77 mm`, Wilcoxon p = 2e−5); **not significant at σ = 1.0 px** (p = 0.057) |
+| **Gain & white-balance compensation** (`0.74×–1.32×` + BGR drift) | Overlap MAE reduced `31.23 → 7.68 / 255` (**−75.4%**), SSIM `0.815 → 0.901` |
+| **Blending trade-off** (fixed region, 5 methods) | No method wins both axes: `radial` has the least visible seam but ghosts on 90% of disagreeing pixels; `hard_seam` never ghosts but shows the full exposure step |
+| **Configured bowl vs. flat BEV** (ray-traced) | Pole top (h = 0.5 m, d = 6 m, front): `6.52 m → 0.47 m` displacement; no change inside the flat floor; ground points on the wall pulled inward by up to `2.9 m` at 8 m |
+| **CPU ↔ GPU shader parity** (`Apple M1 Pro`, `643,996 px`, top-down unlit) | `MAE = 0.020/255`, `PSNR = 65.02 dB`, `SSIM = 0.99975` |
 
 ![Blending Strategy Comparison](docs/images/experiments/blending_comparison.png)
 
@@ -73,10 +75,10 @@ Measured on **Apple M1 Pro** (`4 × 1920×1536` cameras, `1000×1000` LUT/BEV, `
 
 | Path | FPS | What Is Timed |
 |---|---:|---|
-| CPU 2D BEV (`render_bev.py`) | **60.39 FPS** | 4× `cv2.remap` + float32 blend |
-| CPU 3D Bowl Texture (`render_bowl.py`) | **46.40 FPS** | 4× `cv2.remap` + blend + polar clip |
-| GPU OpenGL static draw-only (`--static-only`) | **3,417.68 FPS** | Shader draw only (textures already resident) |
-| GPU OpenGL **upload + draw** (realistic) | **75.72 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
+| CPU 2D BEV (`render_bev.py`) | **58.94 FPS** | 4× `cv2.remap` + float32 blend |
+| CPU 3D Bowl Texture (`render_bowl.py`) | **47.38 FPS** | 4× `cv2.remap` + blend + polar clip |
+| GPU OpenGL static draw-only (`--static-only`) | **2,589.45 FPS** | Shader draw only (textures already resident) |
+| GPU OpenGL **upload + draw** (realistic) | **78.37 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
 
 ---
 
@@ -136,18 +138,24 @@ CAR_LENGTH = 4.8              # Meters along X
 CAR_WIDTH = 1.9               # Meters along Y
 DRAW_CAR_MASK = False
 
-BOWL_MAX_RADIUS = 4.8         # Polar mesh cutoff (meters)
-BOWL_CLIP_RADIUS = 4.9        # Alpha clip radius for 2D bowl texture preview
-BOWL_FLAT_RECT_X = 2.5        # Half-length of inner flat rectangle (meters)
-BOWL_FLAT_RECT_Y = 2.5        # Half-width of inner flat rectangle (meters)
-BOWL_FLAT_MARGIN = 1.5        # Additional flat radial margin before parabolic rise
-BOWL_STEEPNESS = 0.5          # Parabolic coefficient (m^-1)
+BOWL_X_RANGE = (-10.0, 10.0)  # Bowl texture/LUT grid (separate from the BEV grid)
+BOWL_Y_RANGE = (-10.0, 10.0)
+BOWL_PIXELS_PER_METER = 50    # -> 1000x1000 bowl LUT
+BOWL_MAX_RADIUS = 9.5         # Polar mesh cutoff (meters)
+BOWL_CLIP_RADIUS = 9.6        # Alpha clip radius for 2D bowl texture preview
+BOWL_FLAT_RECT_X = 3.0        # Half-length of inner flat rectangle (meters)
+BOWL_FLAT_RECT_Y = 1.5        # Half-width of inner flat rectangle (meters)
+BOWL_FLAT_MARGIN = 1.5        # Flat margin: keeps car + all calibration pads on Z = 0
+BOWL_STEEPNESS = 0.12         # Parabolic coefficient (m^-1): 3-5 m wall at the rim
 
 MASK_RADIUS_SCALE = 1.05
 MASK_MODE = "elliptical"      # "elliptical" | "circular"
 BLEND_MODE = "radial"         # "radial" | "seam_feather" | "hard_seam" | "multiband"
 SEAM_FEATHER_DEG = 15.0
+SEAM_ANGLE_DEG = atan2(CAR_WIDTH/2, CAR_LENGTH/2)  # 21.6 deg: seams toward car corners
 ```
+
+`--gain-comp` / `--gain-comp-per-channel` gains are stored in the LUTs and applied by the real-time CPU and GPU renderers. `--blend-mode multiband` is **offline only**: it affects `bev.png` / `bowl_texture.png`, while the real-time LUTs fall back to `radial` weights.
 
 ---
 

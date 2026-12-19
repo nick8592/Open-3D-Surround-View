@@ -14,9 +14,9 @@ s_{\text{proj}} = s \cdot \frac{h_{\text{cam}}}{h_{\text{cam}} - h_{\text{obj}}}
 \Delta s = s_{\text{proj}} - s = s \cdot \frac{h_{\text{obj}}}{h_{\text{cam}} - h_{\text{obj}}}
 $$
 
-Notice that $\Delta s \to \infty$ as $h_{\text{obj}} \to h_{\text{cam}}$! In a real surround-view camera mounted at $h_{\text{cam}} \approx 1.25\text{ m}$, even a $0.5\text{ m}$ obstacle at $s = 2.5\text{ m}$ stretches outward by **$1.64\text{ m}$** on a flat $Z = 0$ plane.
+Notice that $\Delta s \to \infty$ as $h_{\text{obj}} \to h_{\text{cam}}$. For a camera at $h_{\text{cam}} = 1.25\text{ m}$, a $0.5\text{ m}$ obstacle at $s = 2.5\text{ m}$ stretches outward by $1.67\text{ m}$ on the flat plane.
 
-Raising the periphery onto a curved wall intersects that ray much closer to the object's true horizontal location—reducing radial displacement by **54.9%** at $h_{\text{obj}} = 0.5\text{ m}$ with our default parabolic profile (see [06_experiments_and_ablations.md](06_experiments_and_ablations.md)).
+A bowl only helps where the ray actually reaches the wall. Inside the flat floor the bowl **is** the plane, so the displacement is unchanged. Beyond it, the ray meets the rising wall much closer to the object (e.g. 6.52 m → 0.47 m for a 0.5 m pole 6 m ahead of the car), at the cost of pulling true ground points on the wall toward the car. Experiment 4 in [06_experiments_and_ablations.md](06_experiments_and_ablations.md) ray-traces both effects against the configured surface.
 
 ---
 
@@ -31,6 +31,10 @@ d_x = \max(|x| - a, 0), \qquad d_y = \max(|y| - b, 0), \qquad r(x, y) = \sqrt{d_
 $$
 
 With flat radial margin $m$ (`BOWL_FLAT_MARGIN`) and parabolic steepness $c$ (`BOWL_STEEPNESS`):
+
+Default parameters (`config.py`, v0.3): $a = 3.0$, $b = 1.5$, $m = 1.5$, $c = 0.12\text{ m}^{-1}$, rim radius $9.5\text{ m}$. The flat floor then extends to $|x| = 4.5\text{ m}$ and $|y| = 3.0\text{ m}$, which holds the vehicle and all four calibration pads, and the rim rises to 3.0 m (front/back), 2.6–2.9 m (diagonals) and 5.1 m (sides). The bowl texture uses its own $\pm 10\text{ m}$ grid at 50 px/m (`BOWL_X_RANGE`, `BOWL_PIXELS_PER_METER`), separate from the $\pm 5\text{ m}$ 2D BEV grid.
+
+> v0.2 used $a = b = 2.5$, $m = 1.5$, $c = 0.5$ on the $\pm 5\text{ m}$ BEV grid with a $4.8\text{ m}$ rim. The flat floor then reached past the rim on the diagonals: the "bowl" was 0.32 m high on the axes and flat at 45°. `tests/test_v03_validity.py` guards against this.
 
 $$
 Z(x, y) = \begin{cases}

@@ -60,7 +60,9 @@ def stitch_bowl(
     active_mask = mask_mode or config.MASK_MODE
     lut_blend_mode = "radial" if active_blend in ("hard_seam", "multiband") else active_blend
 
-    X, Y = make_bev_grid(config.BEV_WIDTH, config.BEV_HEIGHT, config.X_RANGE, config.Y_RANGE)
+    X, Y = make_bev_grid(
+        config.BOWL_TEX_WIDTH, config.BOWL_TEX_HEIGHT, config.BOWL_X_RANGE, config.BOWL_Y_RANGE
+    )
     Z = bowl_z(
         X,
         Y,
@@ -104,6 +106,7 @@ def stitch_bowl(
             mask_mode=active_mask,
             blend_mode=lut_blend_mode,
             seam_feather_deg=config.SEAM_FEATHER_DEG,
+            seam_angle_deg=config.SEAM_ANGLE_DEG,
         )
         warped = cv2.remap(
             img,
@@ -130,6 +133,7 @@ def stitch_bowl(
     if not raw_luts:
         raise RuntimeError("No cameras were processed; cannot build 3D bowl texture.")
 
+    unscaled_warps = dict(warped_frames)
     gains = None
     if gain_comp:
         gains = solve_gain_compensation(
@@ -160,6 +164,7 @@ def stitch_bowl(
             weight=lut["weight"],
             valid_mask=lut["valid_mask"],
             image_size=tuple(int(v) for v in lut["image_size"]),
+            gain=gains.get(cam) if gains else None,
         )
         print(f"  Saved LUT -> {lut_path}")
 
@@ -173,24 +178,28 @@ def stitch_bowl(
             valid_masks=valid_masks,
         )
     else:
-        acc = np.zeros((config.BEV_HEIGHT, config.BEV_WIDTH, 3), dtype=np.float32)
+        acc = np.zeros((config.BOWL_TEX_HEIGHT, config.BOWL_TEX_WIDTH, 3), dtype=np.float32)
         for cam, lut in norm_luts.items():
-            acc += warped_frames[cam].astype(np.float32) * lut["weight"][..., np.newaxis]
-        bowl_tex = np.clip(acc, 0.0, 255.0).astype(np.uint8)
+            # Same arithmetic as the real-time CPU/GPU path: float gain, round once
+            src = unscaled_warps[cam].astype(np.float32)
+            if gains:
+                src = src * np.asarray(gains[cam], dtype=np.float32).reshape(1, 1, 3)
+            acc += src * lut["weight"][..., np.newaxis]
+        bowl_tex = np.clip(np.rint(acc), 0.0, 255.0).astype(np.uint8)
     if config.DRAW_CAR_MASK:
         bowl_tex = draw_car_overlay(
-            bowl_tex, config.CAR_LENGTH, config.CAR_WIDTH, config.PIXELS_PER_METER
+            bowl_tex, config.CAR_LENGTH, config.CAR_WIDTH, config.BOWL_PIXELS_PER_METER
         )
 
     cv2.imwrite(paths.bowl_texture_path, bowl_tex)
     save_json(
         os.path.join(paths.bowl_dir, "meta.json"),
         {
-            "bev_width": config.BEV_WIDTH,
-            "bev_height": config.BEV_HEIGHT,
-            "x_range": list(config.X_RANGE),
-            "y_range": list(config.Y_RANGE),
-            "pixels_per_meter": config.PIXELS_PER_METER,
+            "tex_width": config.BOWL_TEX_WIDTH,
+            "tex_height": config.BOWL_TEX_HEIGHT,
+            "x_range": list(config.BOWL_X_RANGE),
+            "y_range": list(config.BOWL_Y_RANGE),
+            "pixels_per_meter": config.BOWL_PIXELS_PER_METER,
             "bowl_max_radius": config.BOWL_MAX_RADIUS,
             "bowl_flat_rect_x": config.BOWL_FLAT_RECT_X,
             "bowl_flat_rect_y": config.BOWL_FLAT_RECT_Y,
@@ -201,6 +210,10 @@ def stitch_bowl(
             "gain_comp": gain_comp,
             "gains": {c: g.tolist() for c, g in gains.items()} if gains else None,
             "cameras": list(norm_luts.keys()),
+            "realtime_note": (
+                "LUT weights are radial/seam_feather/hard_seam; multiband blending is "
+                "offline-only (bowl_texture.png). Gains ARE stored per LUT and applied in real time."
+            ),
         },
     )
     print(f"Saved 3D bowl texture -> {paths.bowl_texture_path}")

@@ -54,29 +54,37 @@ The pure ground floor ($Z = 0$) in `evaluation_error_heatmap.png` is near zero e
 
 ---
 
-## 4.4 Seam Discontinuity Ratio
+## 4.4 Seam Discontinuity Ratio (legacy) and Its Limits
 
-To quantify blending smoothness *without* requiring a ground-truth reference mosaic, `svm.metrics.compute_seam_discontinuity` compares the mean Sobel gradient magnitude along pixels adjacent to a dominant-camera transition (`seam_band`) against valid non-seam pixels (`interior`):
+`svm.metrics.compute_seam_discontinuity` compares the mean Sobel gradient along a dominant-camera transition (`seam_band`) with valid non-seam pixels (`interior`):
 
 $$
 \text{Seam Ratio} = \frac{\mathbb{E}_{p \in \text{seam\_band}}\|\nabla I(p)\|_2}{\mathbb{E}_{p \in \text{interior}}\|\nabla I(p)\|_2}
 $$
 
-Values $> 1.0\times$ indicate a visible edge or exposure step at the seam; values $\le 1.0\times$ indicate smooth blending.
+It is only comparable between images that share the **same** seam mask (as in Experiment 2, where only the gains change). It should not be used to rank blending methods: each method has a different seam location, and blurring the image lowers the ratio, so it rewards exactly the averaging that causes ghosting.
+
+## 4.5 Blending Metrics on a Fixed Region (v0.3)
+
+For comparing blending methods, Experiment 3 uses three metrics on one shared region, `blend_evaluation_region` (pixels seen by ≥ 2 cameras, eroded 2 px):
+
+- **Error-field gradient** (`error_field_gradient`): with a reference $I_{\text{ref}}$ (the same scene without exposure drift), $E = G_\sigma * (I - I_{\text{ref}})$ and the score is the mean / p99 of $\|\nabla E\|$. Content cancels, so a hard exposure step scores high and blur is not rewarded.
+- **Masked MAE** (`masked_mae`) against the same reference.
+- **Ghost fraction** (`ghost_fraction`): among pixels where valid views disagree by more than τ = 30/255, the share whose output is more than τ/2 from **every** valid view, i.e. a colour no camera saw. Hard seams score 0 by construction, so read it together with the error-field gradient. It does not detect objects truncated at a seam.
 
 ---
 
-## 4.5 CPU ↔ GPU Photometric Parity
+## 4.6 CPU ↔ GPU Shader Parity
 
-Using `benchmarks/run_benchmarks.py`, the OpenGL 3.3 Core renderer in `--top-down --unlit` orthographic mode at matching `1000×1000` resolution is compared pixel-for-pixel against `bowl_texture.png` across all observed interior texels (`r <= 4.65 m`, `total_w > 1e-3`):
+`benchmarks/run_benchmarks.py` rebuilds the demo assets (unless `--reuse-workspace`) and renders the OpenGL 3.3 Core pipeline in `--top-down --unlit` orthographic mode at the bowl LUT resolution (`1000×1000`, ±10 m). It compares pixel-for-pixel with `bowl_texture.png` over observed texels (`r <= 9.2 m`, `total_w > 1e-3`):
 
-| Metric | Value (`Apple M1 Pro`, `596,071 px`) |
+| Metric | Value (`Apple M1 Pro`, `643,996 px`) |
 |---|---|
-| MAE | **0.133 / 255** |
-| RMSE | **0.366 / 255** |
+| MAE | **0.020 / 255** |
+| RMSE | **0.143 / 255** |
 | P99 Absolute Diff | **1.0 / 255** |
 | Max Absolute Diff | **3.0 / 255** |
-| PSNR | **56.86 dB** |
-| SSIM | **0.99910** |
+| PSNR | **65.02 dB** |
+| SSIM | **0.99975** |
 
-This confirms exact coordinate, texel-center UV, LUT sampling, and alpha-blending consistency between the CPU reference implementation and the GLSL fragment shader.
+**Scope.** This confirms that coordinates, texel-centre UVs, LUT sampling, gains and alpha blending agree between the CPU reference and the GLSL fragment shader. The orthographic top-down view discards Z, so it does **not** test the 3D surface, depth handling or the perspective view.

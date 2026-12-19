@@ -7,7 +7,7 @@ Open-3D-Surround-View/
 │   ├── calibration.py                    # Chessboard detection, equidistant model, SQPNP + TRF refinement
 │   ├── geometry.py                       # Vehicle-center frame, BEV grid, C^1 bowl surface/normals/mesh, pads
 │   ├── io.py                             # ProjectPaths, NPZ/XML/YAML/JSON/LUT/OBJ I/O (pickle-free archives)
-│   ├── metrics.py                        # SE(3) pose errors, SSIM/PSNR/MAE, seam ratio, image parity
+│   ├── metrics.py                        # SE(3) pose errors, SSIM/PSNR/MAE, fixed-region blend metrics, parity
 │   ├── photometric.py                    # Brown-Lowe gain compensation, hard seam, multi-band Laplacian blend
 │   ├── projection.py                     # World->fisheye projection, weights, LUT normalization, composition
 │   └── synthetic.py                      # Pure-Python analytical equidistant fisheye simulator with exact GT
@@ -54,7 +54,8 @@ Open-3D-Surround-View/
 │   ├── test_calibration_and_projection.py
 │   ├── test_geometry.py
 │   ├── test_photometric_and_gpu.py
-│   └── test_research_modules.py
+│   ├── test_research_modules.py
+│   └── test_v03_validity.py              # Bowl defaults, ray tracing, seam angle, gains, blend metrics
 ├── docs/
 │   ├── 01_camera_calibration.md          # Coordinate frames, Kannala-Brandt model, two-stage & TRF math
 │   ├── 02_bev_2d_mapping.md              # Reverse projection, blending modes, Brown-Lowe photometry

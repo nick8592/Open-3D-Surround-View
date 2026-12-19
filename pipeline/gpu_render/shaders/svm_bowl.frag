@@ -21,16 +21,19 @@ uniform sampler2D lutRight;
 // Blend weights: R=Front, G=Back, B=Left, A=Right
 uniform sampler2D blendMask;
 
+// Per-camera RGB photometric gains solved at stitching time (Front, Back, Left, Right)
+uniform vec3 uGain[4];
+
 // Set to 0 for exact photometric comparison against CPU stitched textures
 uniform int uEnableLighting;
 
-vec3 sampleCamera(sampler2D camTex, vec2 uv, inout float weight)
+vec3 sampleCamera(sampler2D camTex, vec2 uv, vec3 gain, inout float weight)
 {
     if (weight <= 1e-6 || uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
         weight = 0.0;
         return vec3(0.0);
     }
-    return texture(camTex, uv).rgb;
+    return texture(camTex, uv).rgb * gain;
 }
 
 void main()
@@ -41,10 +44,10 @@ void main()
     float wL = weights.b;
     float wR = weights.a;
 
-    vec3 cF = sampleCamera(textureFront, texture(lutFront, TexCoord).rg, wF);
-    vec3 cB = sampleCamera(textureBack,  texture(lutBack,  TexCoord).rg, wB);
-    vec3 cL = sampleCamera(textureLeft,  texture(lutLeft,  TexCoord).rg, wL);
-    vec3 cR = sampleCamera(textureRight, texture(lutRight, TexCoord).rg, wR);
+    vec3 cF = sampleCamera(textureFront, texture(lutFront, TexCoord).rg, uGain[0], wF);
+    vec3 cB = sampleCamera(textureBack, texture(lutBack,  TexCoord).rg, uGain[1], wB);
+    vec3 cL = sampleCamera(textureLeft, texture(lutLeft,  TexCoord).rg, uGain[2], wL);
+    vec3 cR = sampleCamera(textureRight, texture(lutRight, TexCoord).rg, uGain[3], wR);
 
     float totalW = wF + wB + wL + wR;
     if (totalW <= 1e-6) {
