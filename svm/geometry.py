@@ -121,6 +121,151 @@ def bowl_normals(
     return np.stack((nx / norm, ny / norm, nz / norm), axis=-1)
 
 
+def bowl_surface_arc_length(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+    num_quad: int = 32,
+) -> np.ndarray:
+    """Compute radial 3D surface arc length s(x, y) from the vehicle origin along ray (x, y).
+
+    Integrates ds = sqrt(1 + (dz/dr)^2) dr along the ray (t*x, t*y) for t in [0, 1]
+    using Gauss-Legendre quadrature:
+        s(x, y) = int_0^1 sqrt(r_xy^2 + (x * dz/dx + y * dz/dy)^2) dt
+    On the flat floor (Z = 0), s(x, y) equals Euclidean radius sqrt(x^2 + y^2).
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    shape = np.broadcast_shapes(x_arr.shape, y_arr.shape)
+    x_b = np.broadcast_to(x_arr, shape)
+    y_b = np.broadcast_to(y_arr, shape)
+
+    nodes, weights = np.polynomial.legendre.leggauss(num_quad)
+    ts = 0.5 * (nodes + 1.0)
+    ws = 0.5 * weights
+
+    r_xy2 = x_b * x_b + y_b * y_b
+    acc = np.zeros(shape, dtype=np.float64)
+    for t, w in zip(ts, ws):
+        xt = t * x_b
+        yt = t * y_b
+        gx, gy = bowl_gradient(xt, yt, flat_rect_x, flat_rect_y, flat_margin, steepness)
+        dz_dt = x_b * gx + y_b * gy
+        acc += w * np.sqrt(r_xy2 + dz_dt * dz_dt)
+    return acc
+
+
+def _max_rim_arc_length(
+    max_radius: float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+    num_angles: int = 360,
+) -> float:
+    thetas = np.linspace(0.0, 2.0 * np.pi, num_angles, endpoint=False)
+    s_rim = bowl_surface_arc_length(
+        max_radius * np.cos(thetas),
+        max_radius * np.sin(thetas),
+        flat_rect_x,
+        flat_rect_y,
+        flat_margin,
+        steepness,
+    )
+    return float(np.max(s_rim))
+
+
+def arc_length_world_to_tex_xy(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    max_radius: float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map world (x, y) on the bowl to arc-length-parameterized texture-plane (x_t, y_t)."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    r = np.hypot(x_arr, y_arr)
+    s = bowl_surface_arc_length(
+        x_arr, y_arr, flat_rect_x, flat_rect_y, flat_margin, steepness
+    )
+    s_max = max(
+        _max_rim_arc_length(max_radius, flat_rect_x, flat_rect_y, flat_margin, steepness),
+        1e-9,
+    )
+    r_tex = (s / s_max) * max_radius
+    safe_r = np.where(r > 1e-12, r, 1.0)
+    scale = np.where(r > 1e-12, r_tex / safe_r, 0.0)
+    return x_arr * scale, y_arr * scale
+
+
+def arc_length_tex_grid_to_world_3d(
+    x_tex: np.ndarray,
+    y_tex: np.ndarray,
+    max_radius: float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+    num_angles: int = 360,
+    num_radii: int = 256,
+) -> np.ndarray:
+    """Invert arc-length texture-plane (x_tex, y_tex) back to 3D world points (H, W, 3).
+
+    Builds a polar forward lookup table s(theta, r) up to 1.15 * max_radius and
+    inverts it cleanly via vectorized searchsorted + bilinear angle interpolation.
+    """
+    r_limit = max_radius * 1.15
+    thetas = np.linspace(0.0, 2.0 * np.pi, num_angles, endpoint=False)
+    radii = np.linspace(0.0, r_limit, num_radii)
+
+    RR, TT = np.meshgrid(radii, thetas)  # (A, R)
+    s_table = bowl_surface_arc_length(
+        RR * np.cos(TT), RR * np.sin(TT), flat_rect_x, flat_rect_y, flat_margin, steepness
+    )
+    s_max = max(
+        _max_rim_arc_length(max_radius, flat_rect_x, flat_rect_y, flat_margin, steepness),
+        1e-9,
+    )
+    r_tex_table = (s_table / s_max) * max_radius
+
+    # Wrap theta=2pi to theta=0 for periodic interpolation
+    r_tex_wrap = np.vstack([r_tex_table, r_tex_table[:1, :]])
+
+    r_t = np.hypot(x_tex, y_tex)
+    theta_q = np.mod(np.arctan2(y_tex, x_tex), 2.0 * np.pi)
+    ang_pos = theta_q / (2.0 * np.pi) * num_angles
+    a0 = np.floor(ang_pos).astype(np.int32)
+    wa = ang_pos - a0
+    a1 = a0 + 1
+
+    # Invert monotonically along radial rows for neighboring angle bins
+    def _invert_row(a_idx: np.ndarray) -> np.ndarray:
+        out = np.empty_like(r_t, dtype=np.float64)
+        flat_a = a_idx.ravel()
+        flat_rt = r_t.ravel()
+        flat_out = out.ravel()
+        for idx_val in np.unique(flat_a):
+            sel = flat_a == idx_val
+            col = r_tex_wrap[idx_val]
+            flat_out[sel] = np.interp(flat_rt[sel], col, radii)
+        return out
+
+    r_w0 = _invert_row(a0)
+    r_w1 = _invert_row(a1)
+    r_w = (1.0 - wa) * r_w0 + wa * r_w1
+
+    x_w = r_w * np.cos(theta_q)
+    y_w = r_w * np.sin(theta_q)
+    z_w = bowl_z(x_w, y_w, flat_rect_x, flat_rect_y, flat_margin, steepness)
+    return np.stack((x_w, y_w, z_w), axis=-1)
+
+
 def build_bowl_mesh(
     max_radius: float,
     num_rings: int,
@@ -131,8 +276,13 @@ def build_bowl_mesh(
     steepness: float,
     x_range: Tuple[float, float],
     y_range: Tuple[float, float],
+    uv_mode: str = "planar_xy",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Generate a polar-clipped 3D bowl mesh whose Z(x, y) exactly matches ``stitching_bowl``.
+
+    Args:
+        uv_mode: ``"planar_xy"`` (top-down XY UVs) or ``"arc_length"`` (equal
+            radial surface arc-length spacing to preserve steep-wall texel density).
 
     Returns:
         vertices: (V, 3) float64 XYZ in vehicle frame
@@ -155,7 +305,15 @@ def build_bowl_mesh(
     z_arr = bowl_z(x_arr, y_arr, flat_rect_x, flat_rect_y, flat_margin, steepness)
 
     vertices = np.stack((x_arr, y_arr, z_arr), axis=-1)
-    u_arr, v_arr = world_xy_to_gl_uv(x_arr, y_arr, x_range, y_range)
+    if uv_mode == "planar_xy":
+        u_arr, v_arr = world_xy_to_gl_uv(x_arr, y_arr, x_range, y_range)
+    elif uv_mode == "arc_length":
+        xt, yt = arc_length_world_to_tex_xy(
+            x_arr, y_arr, max_radius, flat_rect_x, flat_rect_y, flat_margin, steepness
+        )
+        u_arr, v_arr = world_xy_to_gl_uv(xt, yt, x_range, y_range)
+    else:
+        raise ValueError(f"Unknown uv_mode: {uv_mode!r}")
     uvs = np.stack((u_arr, v_arr), axis=-1)
     normals = bowl_normals(x_arr, y_arr, flat_rect_x, flat_rect_y, flat_margin, steepness)
 
