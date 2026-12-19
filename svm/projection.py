@@ -30,6 +30,7 @@ def compute_camera_weight(
     mask_mode: str = "elliptical",
     blend_mode: str = "radial",
     seam_feather_deg: float = 15.0,
+    seam_angle_deg: float = 45.0,
 ) -> np.ndarray:
     """Compute per-pixel pre-normalized blending weight for a single camera.
 
@@ -42,8 +43,12 @@ def compute_camera_weight(
         mask_radius_scale: >1.0 retains more pixels near the sensor perimeter.
         mask_mode:    "elliptical" (normalizes x by w/2, y by h/2) or "circular".
         blend_mode:   "radial" (quadratic 1 - r^2 falloff) or "seam_feather"
-                      (smooth angular transition centered on diagonal 45° seams).
+                      (smooth angular transition centered on the seams at ``seam_angle_deg``).
         seam_feather_deg: Half-width of the angular feather band in degrees.
+        seam_angle_deg: Seam direction measured from +X. Front/back cameras own
+                      ``|theta| < seam_angle`` around their axis, side cameras own
+                      ``90 - seam_angle``. Use the vehicle-corner angle
+                      ``atan2(W/2, L/2)`` so seams run toward the car corners.
     """
     cx = (img_w - 1) / 2.0
     cy = (img_h - 1) / 2.0
@@ -71,8 +76,12 @@ def compute_camera_weight(
         cam_yaw = CAMERA_YAW_RAD[cam_name]
         # Wrapped angular distance from camera optical axis in [0, pi]
         ang_diff = np.abs(np.arctan2(np.sin(theta - cam_yaw), np.cos(theta - cam_yaw)))
-        half_sector = np.pi / 4.0  # 45° diagonal seams
+        if not 0.0 < seam_angle_deg < 90.0:
+            raise ValueError("seam_angle_deg must lie in (0, 90)")
+        seam = np.deg2rad(seam_angle_deg)
+        half_sector = seam if cam_name in ("Cam_Front", "Cam_Back") else (np.pi / 2.0 - seam)
         feather = np.deg2rad(max(seam_feather_deg, 1e-3))
+        feather = min(feather, 0.5 * min(seam, np.pi / 2.0 - seam) + 1e-6)
         # Smoothstep transition: 1 inside sector, tiny floor outside so occluded
         # areas inside the vehicle footprint do not leave a dark bowtie artifact.
         t = np.clip((ang_diff - (half_sector - feather)) / (2.0 * feather), 0.0, 1.0)
@@ -143,6 +152,7 @@ def build_camera_lut(
     mask_mode: str = "elliptical",
     blend_mode: str = "radial",
     seam_feather_deg: float = 15.0,
+    seam_angle_deg: float = 45.0,
 ) -> Dict[str, np.ndarray]:
     """Build projection map_x/map_y, valid_mask, and unnormalized weight for one camera."""
     map_x, map_y, valid_mask = project_world_to_camera(
@@ -161,6 +171,7 @@ def build_camera_lut(
         mask_mode=mask_mode,
         blend_mode=blend_mode,
         seam_feather_deg=seam_feather_deg,
+        seam_angle_deg=seam_angle_deg,
     )
     return {
         "map_x": map_x,
@@ -221,6 +232,10 @@ def compose_from_luts(
             borderValue=(0, 0, 0),
         )
         weight = lut["weight"]
+        gain = lut.get("gain")
+        if gain is not None and weight.ndim == 2:
+            # Per-channel BGR photometric gain solved at stitching time
+            warped = warped.astype(np.float32) * np.asarray(gain, dtype=np.float32).reshape(1, 1, 3)
         if weight.ndim == 2:
             acc += warped.astype(np.float32) * weight[..., np.newaxis]
             alpha_acc += weight
@@ -228,12 +243,12 @@ def compose_from_luts(
             acc += warped.astype(np.float32) * weight
             alpha_acc += weight[..., 0]
 
-    bgr = np.clip(acc, 0.0, 255.0).astype(np.uint8)
+    bgr = np.clip(np.rint(acc), 0.0, 255.0).astype(np.uint8)
     if not return_alpha:
         return bgr
 
     bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
-    bgra[..., 3] = np.clip(alpha_acc * 255.0, 0.0, 255.0).astype(np.uint8)
+    bgra[..., 3] = np.clip(np.rint(alpha_acc * 255.0), 0.0, 255.0).astype(np.uint8)
     return bgra
 
 
