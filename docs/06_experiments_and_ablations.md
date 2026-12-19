@@ -135,13 +135,13 @@ Simulates a 24-frame reverse-parking maneuver (`640×480`) where the rear camera
 
 ![Dynamic Driving Sequence Gain Tracking](images/experiments/online_gain_sequence.png)
 
-| Method | Final Frame Rear Overlap MAE (/255) |
-|---|---:|
-| No Gain Compensation | 17.54 |
-| Static Frame-0 Gain (v0.3) | 22.22 |
-| **Online Sparse Gain + EMA (v0.4)** | **9.43** |
+| Method | Final Frame Rear Overlap MAE (/255) | Sequence Mean MAE (/255) |
+|---|---:|---:|
+| No Gain Compensation | 26.22 | 15.39 |
+| Static Frame-0 Gain (v0.3) | 26.56 | 15.65 |
+| **Online Sparse Gain + EMA (v0.4)** | **21.56** | **12.53** |
 
-Static stitching-time gains actively degrade once lighting shifts away from the calibration snapshot, whereas `OnlineGainCompensator` tracks the changing `Exp_Front / Exp_Back` ratio per frame using sparse LUT overlap samples.
+Static stitching-time gains degrade once lighting shifts away from the calibration snapshot, whereas `OnlineGainCompensator` (with paired median-of-ratios outlier rejection) tracks the changing `Exp_Front / Exp_Back` ratio (`1.00× → 1.90×`, reaching `1.77×`) per frame using sparse LUT overlap samples even while adjacent 3D parked sedans introduce non-flat parallax in the rear overlap zone.
 
 ---
 

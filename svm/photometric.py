@@ -242,12 +242,12 @@ class OnlineGainCompensator:
         luts: Mapping[str, Mapping[str, np.ndarray]],
         cameras: Optional[Sequence[str]] = None,
         max_samples_per_pair: int = 2048,
-        reg_lambda: float = 1e-2,
+        reg_lambda: float = 1e-3,
         min_overlap_pixels: int = 64,
         gain_bounds: Tuple[float, float] = (0.4, 2.5),
         per_channel: bool = False,
-        ema_alpha: float = 0.35,
-        outlier_thresh: float = 0.15,
+        ema_alpha: float = 0.40,
+        outlier_thresh: float = 0.10,
     ) -> None:
         self.cameras: List[str] = list(cameras) if cameras is not None else list(luts.keys())
         self.n = len(self.cameras)
@@ -311,11 +311,16 @@ class OnlineGainCompensator:
         b = np.full(self.n, self.reg_lambda, dtype=np.float64)
 
         for i, j, vi, vj in pair_samples:
-            # Estimate coarse pair scale from median so global exposure difference
-            # is preserved while localized transient outliers (shadows/glare) are clipped.
-            med_i = max(float(np.median(vi)), 1e-4)
-            med_j = max(float(np.median(vj)), 1e-4)
-            ratio = np.clip(med_j / med_i, 0.25, 4.0)
+            # Estimate coarse pair scale from paired pixel-wise median ratio so
+            # global exposure shifts stay intact while localized 3D parallax,
+            # saturation, and transient shadows are rejected as outliers.
+            pos = (vi > 0.05) & (vj > 0.05) & (vi < 0.96) & (vj < 0.96)
+            if int(np.count_nonzero(pos)) >= 16:
+                ratio = float(np.clip(np.median(vj[pos] / vi[pos]), 0.25, 4.0))
+            else:
+                med_i = max(float(np.median(vi)), 1e-4)
+                med_j = max(float(np.median(vj)), 1e-4)
+                ratio = float(np.clip(med_j / med_i, 0.25, 4.0))
             resid = np.abs(ratio * vi - vj)
             inlier = resid <= self.outlier_thresh
             if int(np.count_nonzero(inlier)) >= max(16, self.min_overlap_pixels // 4):

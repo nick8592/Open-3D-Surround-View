@@ -260,7 +260,11 @@ def build_vehicle_proxy_mesh(
     car_width: float = 1.9,
     car_height: float = 1.45,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Build a low-poly 3D sedan proxy mesh for OpenGL infotainment rendering.
+    """Build a recognizable low-poly 3D sedan proxy mesh for OpenGL infotainment rendering.
+
+    Includes tapered front hood, sloped windshield/rear glass, side mirrors at
+    the lateral camera mounts, headlights, taillights, and wheels so vehicle
+    orientation (+X forward) is unmistakable from both top-down and 3D chase views.
 
     Returns:
         vertices: flat float32 array of (x, y, z, r, g, b, nx, ny, nz) per vertex (stride 9)
@@ -272,6 +276,54 @@ def build_vehicle_proxy_mesh(
     verts: List[float] = []
     indices: List[int] = []
 
+    def _add_prism(
+        x0_bot: float,
+        x1_bot: float,
+        y0_bot: float,
+        y1_bot: float,
+        z0: float,
+        x0_top: float,
+        x1_top: float,
+        y0_top: float,
+        y1_top: float,
+        z1: float,
+        rgb: Tuple[float, float, float],
+    ) -> None:
+        nonlocal verts, indices
+        # 8 corners: bottom (bl, br, fr, fl), top (bl, br, fr, fl)
+        b0 = (x0_bot, y1_bot, z0)
+        b1 = (x0_bot, y0_bot, z0)
+        b2 = (x1_bot, y0_bot, z0)
+        b3 = (x1_bot, y1_bot, z0)
+        t0 = (x0_top, y1_top, z1)
+        t1 = (x0_top, y0_top, z1)
+        t2 = (x1_top, y0_top, z1)
+        t3 = (x1_top, y1_top, z1)
+
+        quads = (
+            (b2, b3, t3, t2),  # +X front
+            (b0, b1, t1, t0),  # -X rear
+            (b3, b0, t0, t3),  # +Y left
+            (b1, b2, t2, t1),  # -Y right
+            (t0, t1, t2, t3),  # +Z top
+            (b1, b0, b3, b2),  # -Z bottom
+        )
+        for p0, p1, p2, p3 in quads:
+            ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            vx, vy, vz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            nx = uy * vz - uz * vy
+            ny = uz * vx - ux * vz
+            nz = ux * vy - uy * vx
+            nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if nlen > 1e-8:
+                nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+            else:
+                nx, ny, nz = 0.0, 0.0, 1.0
+            base = len(verts) // 9
+            for p in (p0, p1, p2, p3):
+                verts.extend([p[0], p[1], p[2], *rgb, nx, ny, nz])
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+
     def _add_box(
         x0: float,
         x1: float,
@@ -281,31 +333,40 @@ def build_vehicle_proxy_mesh(
         z1: float,
         rgb: Tuple[float, float, float],
     ) -> None:
-        nonlocal verts, indices
-        faces_spec = (
-            ((x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1), (1.0, 0.0, 0.0)),   # +X front
-            ((x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (-1.0, 0.0, 0.0)),  # -X rear
-            ((x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1), (0.0, 1.0, 0.0)),   # +Y left
-            ((x1, y0, z0), (x0, y0, z0), (x0, y0, z1), (x1, y0, z1), (0.0, -1.0, 0.0)),  # -Y right
-            ((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1), (0.0, 0.0, 1.0)),   # +Z roof
-            ((x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (0.0, 0.0, -1.0)),  # -Z bottom
-        )
-        for p0, p1, p2, p3, nrm in faces_spec:
-            base = len(verts) // 9
-            for p in (p0, p1, p2, p3):
-                verts.extend([p[0], p[1], p[2], *rgb, *nrm])
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+        _add_prism(x0, x1, y0, y1, z0, x0, x1, y0, y1, z1, rgb)
 
-    # Lower body chassis
-    _add_box(-hl, hl, -hw, hw, 0.18, car_height * 0.56, (0.18, 0.21, 0.26))
-    # Cabin / greenhouse
-    _add_box(-hl * 0.52, hl * 0.34, -hw * 0.84, hw * 0.84, car_height * 0.56, car_height, (0.09, 0.11, 0.14))
-    # Subtle front headlights & rear taillights
-    _add_box(hl - 0.04, hl + 0.02, hw * 0.48, hw * 0.88, 0.42, 0.58, (0.95, 0.96, 1.00))
-    _add_box(hl - 0.04, hl + 0.02, -hw * 0.88, -hw * 0.48, 0.42, 0.58, (0.95, 0.96, 1.00))
-    _add_box(-hl - 0.02, -hl + 0.04, hw * 0.48, hw * 0.88, 0.44, 0.60, (0.92, 0.16, 0.16))
-    _add_box(-hl - 0.02, -hl + 0.04, -hw * 0.88, -hw * 0.48, 0.44, 0.60, (0.92, 0.16, 0.16))
-    # Four wheels (subtle dark tire blocks)
+    body_rgb = (0.30, 0.35, 0.42)       # metallic slate silver-blue
+    hood_rgb = (0.33, 0.38, 0.46)       # subtle hood highlight
+    glass_rgb = (0.06, 0.08, 0.11)      # dark tinted windshield / windows
+    roof_rgb = (0.26, 0.31, 0.38)       # roof panel
+    trim_rgb = (0.08, 0.09, 0.10)       # bumpers & mirrors
+
+    # Lower chassis skirt + fenders
+    _add_prism(-hl, hl, -hw, hw, 0.18, -hl * 0.98, hl * 0.96, -hw * 0.96, hw * 0.96, 0.72, body_rgb)
+    # Slightly sloped front hood (+X) so forward end is clearly longer & lower
+    _add_prism(hl * 0.30, hl * 0.96, -hw * 0.90, hw * 0.90, 0.72, hl * 0.25, hl * 0.90, -hw * 0.84, hw * 0.84, 0.82, hood_rgb)
+    # Short rear decklid (-X)
+    _add_prism(-hl * 0.98, -hl * 0.56, -hw * 0.90, hw * 0.90, 0.72, -hl * 0.94, -hl * 0.54, -hw * 0.84, hw * 0.84, 0.84, body_rgb)
+    # Greenhouse / sloped windshield + rear window
+    _add_prism(-hl * 0.62, hl * 0.34, -hw * 0.84, hw * 0.84, 0.82, -hl * 0.36, hl * 0.08, -hw * 0.70, hw * 0.70, car_height - 0.04, glass_rgb)
+    # Roof cap
+    _add_box(-hl * 0.35, hl * 0.07, -hw * 0.68, hw * 0.68, car_height - 0.04, car_height, roof_rgb)
+    # Side mirrors at lateral camera positions (x ~ +0.55)
+    for sy in (-1.0, 1.0):
+        my0, my1 = sy * hw, sy * (hw + 0.15)
+        _add_box(0.46, 0.64, min(my0, my1), max(my0, my1), 0.82, 0.94, trim_rgb)
+
+    # Front & rear bumper trims
+    _add_box(hl - 0.05, hl + 0.02, -hw * 0.92, hw * 0.92, 0.18, 0.36, trim_rgb)
+    _add_box(-hl - 0.02, -hl + 0.05, -hw * 0.92, hw * 0.92, 0.18, 0.36, trim_rgb)
+
+    # Front LED headlights (bright cool white) & rear taillights (red)
+    _add_box(hl - 0.04, hl + 0.02, hw * 0.46, hw * 0.88, 0.50, 0.66, (0.98, 0.98, 1.00))
+    _add_box(hl - 0.04, hl + 0.02, -hw * 0.88, -hw * 0.46, 0.50, 0.66, (0.98, 0.98, 1.00))
+    _add_box(-hl - 0.02, -hl + 0.04, hw * 0.46, hw * 0.88, 0.54, 0.70, (0.94, 0.14, 0.14))
+    _add_box(-hl - 0.02, -hl + 0.04, -hw * 0.88, -hw * 0.46, 0.54, 0.70, (0.94, 0.14, 0.14))
+
+    # Four tires
     ax_f, ax_r = 0.29 * car_length, -0.29 * car_length
     for wx in (ax_f, ax_r):
         for sy in (-1.0, 1.0):
