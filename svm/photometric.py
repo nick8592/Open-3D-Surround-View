@@ -102,7 +102,7 @@ def apply_gain_compensation(
     elif g.ndim == 1:
         g = g.reshape(1, 1, -1)
     compensated = image.astype(np.float32) * g
-    return np.clip(compensated, 0.0, 255.0).astype(np.uint8)
+    return np.clip(np.rint(compensated), 0.0, 255.0).astype(np.uint8)
 
 
 def hard_seam_weights(
@@ -224,4 +224,4 @@ def blend_multiband(
         recon = cv2.pyrUp(recon, dstsize=(tw, th)) + blended_pyr[lvl]
 
     recon[~total_valid] = 0.0
-    return np.clip(recon, 0.0, 255.0).astype(np.uint8)
+    return np.clip(np.rint(recon), 0.0, 255.0).astype(np.uint8)
