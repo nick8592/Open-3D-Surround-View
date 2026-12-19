@@ -37,7 +37,7 @@ class CylinderObstacle:
 
 @dataclass(frozen=True)
 class BoxObstacle:
-    """Axis-aligned 3D rectangular obstacle resting on Z = 0."""
+    """Axis-aligned 3D rectangular obstacle resting on Z = z_min."""
 
     x_min: float
     x_max: float
@@ -45,6 +45,7 @@ class BoxObstacle:
     y_max: float
     height: float
     color_bgr: Tuple[float, float, float] = (75.0, 82.0, 92.0)
+    z_min: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -204,7 +205,6 @@ def _shade_ground(
     show_parking_lines: bool = True,
 ) -> np.ndarray:
     """Evaluate procedural BGR parking-lot albedo on ground plane (Z = 0)."""
-    # Subtle deterministic asphalt grain using smooth trig hash
     grain = (
         np.sin(x * 19.3 + y * 11.7) * 0.5
         + np.sin(x * 43.1 - y * 29.3) * 0.5
@@ -214,37 +214,27 @@ def _shade_ground(
     base[..., 1] = 68.0 + grain
     base[..., 2] = 66.0 + grain
 
-    # Subtle 1 m world coordinate grid for quantitative metric visualization
     if show_metric_grid:
         fx = np.abs(x - np.round(x))
         fy = np.abs(y - np.round(y))
         grid_line = (fx < 0.015) | (fy < 0.015)
         base[grid_line] = (92.0, 92.0, 90.0)
-
-        # Highlight X/Y cardinal axes weakly beyond vehicle footprint
         major = ((np.abs(y) < 0.025) & (np.abs(x) > 2.6)) | (
             (np.abs(x) < 0.025) & (np.abs(y) > 1.2)
         )
         base[major] = (118.0, 125.0, 130.0)
 
-    # Parking-bay lines & crosswalk accent
     if show_parking_lines:
-        # Outer parking bay border lines at Y = ±3.2m (between X=-4.5..4.5)
         bay_y = (np.abs(np.abs(y) - 3.2) < 0.06) & (np.abs(x) <= 4.6)
         bay_x = (np.abs(np.abs(x) - 4.6) < 0.06) & (np.abs(y) <= 3.2)
-        # Yellow lane markings at side edges
         yellow_mark = (np.abs(np.abs(y) - 2.95) < 0.04) & (np.abs(x) <= 2.4)
-        # Dashed diagonal corner cues to reveal seam alignment clearly
         base[bay_y | bay_x] = (232.0, 232.0, 230.0)
         base[yellow_mark] = (45.0, 195.0, 235.0)
 
-        # Front crosswalk bars around X = 4.0..4.5 (kept outside front pad if pads shown)
         if not pads:
             cross_x = (x >= 3.3) & (x <= 4.35)
             stripe = (np.mod(y + 10.0, 0.5) < 0.22) & (np.abs(y) < 2.2)
             base[cross_x & stripe] = (238.0, 238.0, 238.0)
-
-            # Diagonal colored reference tiles at corners to test seam blending clearly
             for sx, sy, col in (
                 (1.0, 1.0, (180.0, 145.0, 95.0)),
                 (1.0, -1.0, (180.0, 145.0, 95.0)),
@@ -255,7 +245,6 @@ def _shade_ground(
                 ring_mask = (dist_ring >= 0.45) & (dist_ring <= 0.60)
                 base[ring_mask] = col
 
-    # Ground calibration checkerboards (with 1-square white quiet zone border)
     for pad in pads:
         pts, _ = get_pad_3d_points(
             pad.center_x,
@@ -266,7 +255,6 @@ def _shade_ground(
             pad.square_size,
         )
         sq = pad.square_size
-        # Local pad axes along +j (width) and +i (height)
         p00 = pts[0, :2]
         u_axis = (pts[1, :2] - p00) / sq
         v_axis = (pts[pad.pattern_w, :2] - p00) / sq
@@ -290,13 +278,161 @@ def _shade_ground(
             board_col = np.where(is_dark[..., np.newaxis], 22.0, 240.0).astype(np.float32)
             base[inside_board] = board_col
 
-    # Slight soft ambient occlusion beneath vehicle footprint
     dx_car = np.maximum(np.abs(x) - 2.4, 0.0)
     dy_car = np.maximum(np.abs(y) - 0.95, 0.0)
     dist_car = np.hypot(dx_car, dy_car)
     ao = np.clip(0.55 + 0.45 * (dist_car / 0.6), 0.55, 1.0)
     base *= ao[..., np.newaxis]
     return base
+
+
+def _shade_parking_lot_ground(
+    bx: np.ndarray,
+    by: np.ndarray,
+    ego_x: np.ndarray,
+    ego_y: np.ndarray,
+) -> np.ndarray:
+    """Shade a physically realistic covered parking-bay floor in lot coordinates.
+
+    Layout (lot frame):
+    - Covered parking bays along X_lot in [-5.3, -0.1]:
+      * Center target stall: Y_lot in [-1.35, +1.35] (2.7 m wide x 5.2 m long)
+      * Left / Right adjacent stalls: Y_lot in [1.35, 4.05], [-4.05, -1.35]
+      * Outer bays beyond |Y_lot| > 4.05
+    - Driving aisle in X_lot in [-0.1, +6.6], with dashed centerline at X_lot = +3.25
+    - Across-aisle stalls in X_lot in [+6.6, +11.6]
+    - Canopy shadow gradient darkening smoothly as X_lot < -0.6 m
+    - Vehicle-local ambient occlusion computed from (ego_x, ego_y) so the
+      car shadow stays anchored beneath the ego vehicle as it reverses.
+    """
+    grain = (
+        np.sin(bx * 17.7 + by * 13.1) * 0.5
+        + np.sin(bx * 39.3 - by * 27.9) * 0.5
+    ) * 4.5
+    base = np.empty(bx.shape + (3,), dtype=np.float32)
+    base[..., 0] = 62.0 + grain
+    base[..., 1] = 62.0 + grain
+    base[..., 2] = 60.0 + grain
+
+    # Subtle concrete expansion joints (2.7 m lateral x 2.6 m longitudinal)
+    joint_y = np.abs(np.mod(by, 2.7) - 1.35) < 0.014
+    joint_x = np.abs(np.mod(bx + 5.3, 2.6) - 1.3) < 0.014
+    base[joint_y | joint_x] = (50.0, 50.0, 49.0)
+
+    def _aa_band(dist: np.ndarray, half_w: float, edge: float = 0.025) -> np.ndarray:
+        return np.clip((half_w + edge - dist) / (2.0 * edge), 0.0, 1.0)
+
+    # Painted parking stall dividers at Y = +-1.35, +-4.05, +-6.75 (bay edges, NOT centers!)
+    in_stall_row = (bx >= -5.35) & (bx <= -0.05) & (np.abs(by) <= 6.85)
+    d_sep = np.abs(np.mod(by, 2.7) - 1.35)
+    w_sep = np.where(in_stall_row, _aa_band(d_sep, 0.055), 0.0)
+    w_back = np.where(np.abs(by) <= 6.85, _aa_band(np.abs(bx + 5.30), 0.055), 0.0)
+
+    # Across-aisle parking bays (X in [6.6, 11.6])
+    across_row = (bx >= 6.6) & (bx <= 11.6) & (np.abs(by) <= 8.15)
+    w_across_sep = np.where(across_row, _aa_band(d_sep, 0.055), 0.0)
+    w_across_front = np.where(np.abs(by) <= 8.15, _aa_band(np.abs(bx - 6.6), 0.055), 0.0)
+
+    w_white = np.maximum.reduce([w_sep, w_back, w_across_sep, w_across_front])
+    if np.any(w_white > 0.0):
+        white_col = np.array([224.0, 226.0, 228.0], dtype=np.float32)
+        base = base * (1.0 - w_white[..., np.newaxis]) + white_col * w_white[..., np.newaxis]
+
+    # Dashed driving-aisle centerline at X = +3.25 m
+    in_dash = np.mod(by + 20.0, 2.4) < 1.1
+    w_aisle = np.where(in_dash, _aa_band(np.abs(bx - 3.25), 0.045), 0.0)
+
+    # Subtle yellow highlight ticks at target bay entrance corners (-0.1, +-1.35)
+    in_tick = (bx >= -0.65) & (bx <= -0.05)
+    w_tick = np.where(in_tick, _aa_band(np.abs(np.abs(by) - 1.35), 0.060), 0.0)
+    w_yellow = np.maximum(w_aisle, w_tick)
+    if np.any(w_yellow > 0.0):
+        yellow_col = np.array([68.0, 198.0, 236.0], dtype=np.float32)
+        base = base * (1.0 - w_yellow[..., np.newaxis]) + yellow_col * w_yellow[..., np.newaxis]
+
+    # Overhead parking-canopy shadow entering the stall row (X < -0.4 m)
+    canopy_t = np.clip((-0.4 - bx) / 2.2, 0.0, 1.0)
+    canopy_shade = 1.0 - 0.34 * (canopy_t * canopy_t * (3.0 - 2.0 * canopy_t))
+    base *= canopy_shade[..., np.newaxis].astype(np.float32)
+
+    # Ego vehicle-attached soft ambient occlusion (stays under ego car!)
+    dx_car = np.maximum(np.abs(ego_x) - 2.35, 0.0)
+    dy_car = np.maximum(np.abs(ego_y) - 0.92, 0.0)
+    dist_car = np.hypot(dx_car, dy_car)
+    ao = np.clip(0.45 + 0.55 * (dist_car / 0.55), 0.45, 1.0)
+    base *= ao[..., np.newaxis].astype(np.float32)
+    return base
+
+
+def _parked_sedan_boxes(cx: float, cy: float, body_bgr: Tuple[float, float, float]) -> List[BoxObstacle]:
+    """Build a realistic multi-part parked sedan (body + inset cabin) centered at (cx, cy)."""
+    hl = 2.15
+    hw = 0.86
+    cabin_bgr = (body_bgr[0] * 0.42, body_bgr[1] * 0.42, body_bgr[2] * 0.42)
+    return [
+        BoxObstacle(
+            x_min=cx - hl,
+            x_max=cx + hl,
+            y_min=cy - hw,
+            y_max=cy + hw,
+            z_min=0.14,
+            height=0.68,
+            color_bgr=body_bgr,
+        ),
+        BoxObstacle(
+            x_min=cx - hl * 0.50,
+            x_max=cx + hl * 0.36,
+            y_min=cy - hw * 0.78,
+            y_max=cy + hw * 0.78,
+            z_min=0.68,
+            height=1.18,
+            color_bgr=cabin_bgr,
+        ),
+    ]
+
+
+def compute_reverse_parking_trajectory(
+    num_frames: int = 24,
+    wheelbase: float = 2.85,
+    rear_axle_x: float = -1.425,
+    parked_center_x: float = -2.65,
+    step_m: float = 0.27,
+    max_steer_deg: float = 32.0,
+) -> List[Tuple[float, float, float, float]]:
+    """Compute a kinematically exact, collision-free reverse-parking trajectory.
+
+    Constructed via time-reversible Ackermann bicycle integration starting from
+    the parked pose ``(parked_center_x, 0.0, yaw=0.0)`` so the ego vehicle never
+    slips laterally and its instantaneous steering angle matches the tangent path
+    into the target stall.
+
+    Returns:
+        List of ``(ego_x, ego_y, ego_yaw_rad, steer_deg)`` in parking-lot world frame.
+    """
+    xr = parked_center_x + rear_axle_x
+    yr = 0.0
+    psi = 0.0
+    poses_fwd: List[Tuple[float, float, float, float]] = [
+        (xr - rear_axle_x * math.cos(psi), yr - rear_axle_x * math.sin(psi), psi, 0.0)
+    ]
+    n_steps = max(num_frames - 1, 1)
+    for k in range(n_steps):
+        u = k / float(max(n_steps - 1, 1))
+        if u < 0.24:
+            delta = 0.0
+        else:
+            t = min(1.0, (u - 0.24) / 0.62)
+            delta = -max_steer_deg * math.sin(t * math.pi * 0.5)
+        dpsi = (step_m / wheelbase) * math.tan(math.radians(delta))
+        psi_mid = psi + 0.5 * dpsi
+        xr += step_m * math.cos(psi_mid)
+        yr += step_m * math.sin(psi_mid)
+        psi += dpsi
+        xc = xr - rear_axle_x * math.cos(psi)
+        yc = yr - rear_axle_x * math.sin(psi)
+        poses_fwd.append((xc, yc, psi, float(delta)))
+
+    return list(reversed(poses_fwd))
 
 
 def _intersect_cylinder(
@@ -366,7 +502,7 @@ def _intersect_box(
     box: BoxObstacle,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Slab-method ray-AABB intersection for 3D rectangular obstacles."""
-    bounds_min = np.array([box.x_min, box.y_min, 0.0], dtype=np.float64)
+    bounds_min = np.array([box.x_min, box.y_min, box.z_min], dtype=np.float64)
     bounds_max = np.array([box.x_max, box.y_max, box.height], dtype=np.float64)
 
     inv_d = np.where(np.abs(dirs) > 1e-12, 1.0 / np.where(np.abs(dirs) > 1e-12, dirs, 1.0), 1e30)
@@ -728,107 +864,113 @@ def render_parking_maneuver_sequence(
     img_w: int = 640,
     img_h: int = 480,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Tuple[np.ndarray, np.ndarray]], List[Dict[str, object]]]:
-    """Render a multi-frame reverse-parking sequence with dynamic lighting & steering.
+    """Render a kinematically exact reverse-parking maneuver with realistic environment.
 
-    Moves the world parking bay & obstacles relative to the vehicle frame across
-    ``num_frames`` steps while varying rear-camera shadow exposure, returning
-    per-frame raw camera dicts and steering angles for real-time playback/testing.
+    Uses true Ackermann bicycle-model integration to back the ego vehicle from
+    the driving aisle into a 2.7 m x 5.2 m covered bay flanked by parked sedans,
+    a rear wheel stop, concrete garage walls/columns, and realistic canopy
+    exposure drop on ``Cam_Back`` (down to 0.63x).
     """
     K, D, extrinsics = default_surround_rig(img_w=img_w, img_h=img_h)
     rays_cam, valid_fov = pixel_rays_cam(img_w, img_h, K, D)
     sun_dir = np.array([0.35, 0.25, 0.90], dtype=np.float64)
     sun_dir /= np.linalg.norm(sun_dir)
 
-    # Precompute world-frame ray directions per camera
     cam_rays = {}
     for cam, (rvec, tvec) in extrinsics.items():
         R, _ = cv2.Rodrigues(rvec)
         origin = (-R.T @ tvec).ravel()
         cam_rays[cam] = (origin, rays_cam @ R)
 
-    # World obstacles anchored to the parking bay (two parked cars flanking the stall + rear wall bollards)
-    base_boxes = [
-        BoxObstacle(x_min=-6.6, x_max=-1.8, y_min=1.55, y_max=3.45, height=1.35, color_bgr=(95.0, 82.0, 72.0)),
-        BoxObstacle(x_min=-6.6, x_max=-1.8, y_min=-3.45, y_max=-1.55, height=1.35, color_bgr=(72.0, 88.0, 110.0)),
-    ]
-    base_cyls = [
-        CylinderObstacle(x=-6.8, y=1.35, radius=0.14, height=1.3),
-        CylinderObstacle(x=-6.8, y=-1.35, radius=0.14, height=1.3),
+    # Realistic parking-lot surroundings in fixed lot world coordinates
+    lot_boxes: List[BoxObstacle] = []
+    # Two adjacent parked sedans centered inside neighboring 2.7 m bays (Y = +-2.75 m)
+    lot_boxes.extend(_parked_sedan_boxes(cx=-2.70, cy=2.82, body_bgr=(120.0, 96.0, 76.0)))
+    lot_boxes.extend(_parked_sedan_boxes(cx=-2.70, cy=-2.82, body_bgr=(80.0, 96.0, 122.0)))
+    # Concrete wheel-stop curb cleanly behind rear tires (rear tires stop at ~-4.42 m)
+    lot_boxes.append(
+        BoxObstacle(
+            x_min=-4.68, x_max=-4.50, y_min=-0.95, y_max=0.95,
+            z_min=0.0, height=0.11, color_bgr=(60.0, 180.0, 215.0),
+        )
+    )
+    # Parking garage concrete perimeter walls (prevents unnatural empty sky ring on 3D bowl)
+    lot_boxes.extend(
+        [
+            BoxObstacle(x_min=-6.2, x_max=-5.8, y_min=-12.0, y_max=12.0, z_min=0.0, height=2.6, color_bgr=(92.0, 95.0, 98.0)),
+            BoxObstacle(x_min=11.5, x_max=12.0, y_min=-12.0, y_max=12.0, z_min=0.0, height=2.6, color_bgr=(102.0, 105.0, 108.0)),
+            BoxObstacle(x_min=-6.2, x_max=12.0, y_min=9.2, y_max=9.6, z_min=0.0, height=2.6, color_bgr=(96.0, 99.0, 102.0)),
+            BoxObstacle(x_min=-6.2, x_max=12.0, y_min=-9.6, y_max=-9.2, z_min=0.0, height=2.6, color_bgr=(96.0, 99.0, 102.0)),
+        ]
+    )
+    # Safety bollards cleanly outside the rear stall corners
+    lot_cyls = [
+        CylinderObstacle(x=-5.55, y=1.42, radius=0.13, height=1.15),
+        CylinderObstacle(x=-5.55, y=-1.42, radius=0.13, height=1.15),
     ]
 
+    trajectory = compute_reverse_parking_trajectory(num_frames=num_frames)
     seq: List[Dict[str, object]] = []
-    for f_idx in range(num_frames):
+
+    for f_idx, (ego_x, ego_y, ego_yaw, steer_deg) in enumerate(trajectory):
         u = f_idx / float(max(num_frames - 1, 1))
-        # Smooth reverse S-curve into stall at x_stall = -4.2, y_stall = 0
-        # Vehicle moves backward (bay moves forward +X relative to car)
-        bay_shift_x = 3.2 * u
-        bay_shift_y = 1.15 * (1.0 - u) ** 2
-        bay_yaw = math.radians(-16.0 * (1.0 - u))
-        steer_deg = 26.0 * (1.0 - u) - 4.0 * math.sin(u * math.pi)
+        cos_y, sin_y = math.cos(ego_yaw), math.sin(ego_yaw)
 
-        c_y, s_y = math.cos(-bay_yaw), math.sin(-bay_yaw)
-
-        # Shadow sweeps over rear camera as vehicle backs under parking canopy
+        # Realistic exposure drop as rear enters covered parking bay canopy
         cam_exposures = {
             "Cam_Front": 1.05 + 0.15 * u,
             "Cam_Left": 1.00 - 0.12 * u,
             "Cam_Right": 1.02 - 0.08 * u,
-            "Cam_Back": 1.05 - 0.42 * u,  # drops down to 0.63x in stall shadow!
+            "Cam_Back": 1.05 - 0.42 * u,  # drops smoothly to 0.63x under bay shadow
         }
 
         frames_bgr: Dict[str, np.ndarray] = {}
         for cam, (origin, dirs_w) in cam_rays.items():
             img = np.empty((img_h, img_w, 3), dtype=np.float32)
+            # Subtle parking-garage ceiling / overcast horizon gradient
             sky_t = np.clip(dirs_w[..., 2], 0.0, 1.0)[..., np.newaxis]
-            img[...] = (1.0 - sky_t) * np.array([210.0, 198.0, 185.0]) + sky_t * np.array([180.0, 130.0, 90.0])
+            img[...] = (1.0 - sky_t) * np.array([108.0, 112.0, 116.0]) + sky_t * np.array([72.0, 76.0, 82.0])
             t_min = np.full((img_h, img_w), np.inf, dtype=np.float64)
 
-            dz = dirs_w[..., 2]
-            hit_g = valid_fov & (dz < -1e-6)
-            t_g = np.where(hit_g, -origin[2] / np.where(hit_g, dz, -1.0), np.inf)
-            hit_g &= (t_g > 1e-4) & (t_g < 40.0)
-            if np.any(hit_g):
-                wx = origin[0] + t_g[hit_g] * dirs_w[hit_g, 0] - bay_shift_x
-                wy = origin[1] + t_g[hit_g] * dirs_w[hit_g, 1] - bay_shift_y
-                # Rotate into parking-bay coordinates
-                bx = c_y * wx - s_y * wy
-                by = s_y * wx + c_y * wy
-                ground = _shade_ground(bx, by, pads=(), show_metric_grid=True, show_parking_lines=True)
-                # Paint crisp target parking stall lines around x in [-6.8, -1.8], y in [-1.35, 1.35]
-                stall = (
-                    ((np.abs(np.abs(by) - 1.35) < 0.05) & (bx >= -6.8) & (bx <= -1.8))
-                    | ((np.abs(bx + 6.8) < 0.06) & (np.abs(by) <= 1.35))
-                )
-                ground[stall] = (55.0, 215.0, 245.0)
-                img[hit_g] = ground
-                t_min[hit_g] = t_g[hit_g]
-
-            # Transform ray origin & dirs into bay frame for rigid obstacle intersection
-            o_bay = np.array(
+            o_lot = np.array(
                 [
-                    c_y * (origin[0] - bay_shift_x) - s_y * (origin[1] - bay_shift_y),
-                    s_y * (origin[0] - bay_shift_x) + c_y * (origin[1] - bay_shift_y),
+                    ego_x + cos_y * origin[0] - sin_y * origin[1],
+                    ego_y + sin_y * origin[0] + cos_y * origin[1],
                     origin[2],
                 ],
                 dtype=np.float64,
             )
-            dirs_bay = np.stack(
+            dirs_lot = np.stack(
                 (
-                    c_y * dirs_w[..., 0] - s_y * dirs_w[..., 1],
-                    s_y * dirs_w[..., 0] + c_y * dirs_w[..., 1],
+                    cos_y * dirs_w[..., 0] - sin_y * dirs_w[..., 1],
+                    sin_y * dirs_w[..., 0] + cos_y * dirs_w[..., 1],
                     dirs_w[..., 2],
                 ),
                 axis=-1,
             )
-            for cyl in base_cyls:
-                tc, nc, cc = _intersect_cylinder(o_bay, dirs_bay, cyl)
+
+            dz = dirs_lot[..., 2]
+            hit_g = valid_fov & (dz < -1e-6)
+            t_g = np.where(hit_g, -o_lot[2] / np.where(hit_g, dz, -1.0), np.inf)
+            hit_g &= (t_g > 1e-4) & (t_g < 45.0)
+            if np.any(hit_g):
+                bx = o_lot[0] + t_g[hit_g] * dirs_lot[hit_g, 0]
+                by = o_lot[1] + t_g[hit_g] * dirs_lot[hit_g, 1]
+                vx = origin[0] + t_g[hit_g] * dirs_w[hit_g, 0]
+                vy = origin[1] + t_g[hit_g] * dirs_w[hit_g, 1]
+                img[hit_g] = _shade_parking_lot_ground(bx, by, vx, vy)
+                t_min[hit_g] = t_g[hit_g]
+
+            for cyl in lot_cyls:
+                tc, nc, cc = _intersect_cylinder(o_lot, dirs_lot, cyl)
                 m = valid_fov & (tc < t_min)
                 if np.any(m):
                     ndotl = np.clip(np.sum(nc[m] * sun_dir, axis=-1), 0.0, 1.0)
                     img[m] = cc[m] * (0.45 + 0.55 * ndotl).astype(np.float32)[..., np.newaxis]
                     t_min[m] = tc[m]
-            for box in base_boxes:
-                tb, nb, cb = _intersect_box(o_bay, dirs_bay, box)
+
+            for box in lot_boxes:
+                tb, nb, cb = _intersect_box(o_lot, dirs_lot, box)
                 m = valid_fov & (tb < t_min)
                 if np.any(m):
                     ndotl = np.clip(np.sum(nb[m] * sun_dir, axis=-1), 0.0, 1.0)
@@ -842,6 +984,7 @@ def render_parking_maneuver_sequence(
         seq.append(
             {
                 "frame_idx": f_idx,
+                "ego_pose": (float(ego_x), float(ego_y), float(math.degrees(ego_yaw))),
                 "steering_deg": float(steer_deg),
                 "exposures": cam_exposures,
                 "frames_bgr": frames_bgr,

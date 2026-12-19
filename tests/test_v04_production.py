@@ -37,6 +37,7 @@ from svm.projection import (
     normalize_lut_weights,
 )
 from svm.synthetic import (
+    compute_reverse_parking_trajectory,
     default_surround_rig,
     make_camera_pose,
     render_fisheye_scene,
@@ -247,3 +248,40 @@ def test_export_gpu_assets_float16_halves_bytes_and_preserves_sentinel(tmp_path)
     arr = np.fromfile(os.path.join(paths.gpu_assets_dir, "lut_Front.bin"), dtype=np.float16).reshape(h, w, 2)
     np.testing.assert_allclose(arr[0, 0], [-1.0, -1.0])
     np.testing.assert_allclose(arr[4, 4], [320.5 / 640.0, 240.5 / 480.0], atol=1e-3)
+
+
+def test_reverse_parking_trajectory_is_kinematic_and_collision_free():
+    traj = compute_reverse_parking_trajectory(num_frames=24)
+    assert len(traj) == 24
+    # Ends parked dead-center in the target stall facing +X (yaw=0, steer=0)
+    end_x, end_y, end_yaw, end_steer = traj[-1]
+    assert end_x == pytest.approx(-2.65, abs=1e-4)
+    assert end_y == pytest.approx(0.0, abs=1e-4)
+    assert end_yaw == pytest.approx(0.0, abs=1e-4)
+    assert end_steer == pytest.approx(0.0, abs=1e-4)
+
+    # Zero lateral crab-walking: rear-axle velocity vector must align with vehicle heading
+    rear_axle_x = config.CAR_REAR_AXLE_X
+    for k in range(len(traj) - 1):
+        x0, y0, yaw0, _ = traj[k]
+        x1, y1, yaw1, _ = traj[k + 1]
+        xr0 = x0 + rear_axle_x * np.cos(yaw0)
+        yr0 = y0 + rear_axle_x * np.sin(yaw0)
+        xr1 = x1 + rear_axle_x * np.cos(yaw1)
+        yr1 = y1 + rear_axle_x * np.sin(yaw1)
+        dx, dy = xr1 - xr0, yr1 - yr0
+        yaw_mid = 0.5 * (yaw0 + yaw1)
+        lateral_slip = -dx * np.sin(yaw_mid) + dy * np.cos(yaw_mid)
+        assert abs(lateral_slip) < 1e-3
+
+        # Maintain >= 0.5 m clearance to adjacent parked sedans (x in [-4.85, -0.55], |y| in [1.96, 3.68])
+        for lx in np.linspace(-config.CAR_LENGTH * 0.5, config.CAR_LENGTH * 0.5, 9):
+            for ly in (-config.CAR_WIDTH * 0.5, config.CAR_WIDTH * 0.5):
+                wx = x0 + lx * np.cos(yaw0) - ly * np.sin(yaw0)
+                wy = y0 + lx * np.sin(yaw0) + ly * np.cos(yaw0)
+                for sy in (-1.0, 1.0):
+                    ox = max(-4.85 - wx, 0.0, wx - (-0.55))
+                    y0_b, y1_b = (1.96, 3.68) if sy > 0 else (-3.68, -1.96)
+                    oy = max(y0_b - wy, 0.0, wy - y1_b)
+                    assert np.hypot(ox, oy) >= 0.5
+
