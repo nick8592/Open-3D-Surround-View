@@ -1,7 +1,7 @@
 # Runtime dependencies
 # NumPy 2.x can break older pre-compiled CV/OpenGL wheels; capped <2.0.
 numpy<2.0.0
-opencv-python>=4.5.4
+opencv-python==4.5.4.60
 PyYAML>=6.0.3
 scipy>=1.10.0
 Pillow>=10.0.0
