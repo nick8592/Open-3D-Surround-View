@@ -21,7 +21,14 @@ jobs:
           pip install -r requirements-dev.txt
           pip install --no-deps -e .
 
+      - name: Build C++ runtime (warnings are errors)
+        run: |
+          cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build cpp/build -j
+
       - name: Run unit and integration tests
+        env:
+          SVM_REQUIRE_CPP: "1"  # C++ parity tests must run, not skip
         run: pytest -v
 
       - name: Check bash runner syntax
