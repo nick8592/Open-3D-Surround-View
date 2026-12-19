@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use Open-3D-Surround-View in research or teaching, please cite it using the metadata below."
+title: "Open-3D-Surround-View"
+abstract: "An open-source, end-to-end Python and OpenGL pipeline for equidistant fisheye camera calibration, 2D Bird's-Eye View stitching, photometric gain and multi-band blending, C^1 rounded-rectangle 3D bowl rendering, and reproducible ablation experiments for research and education."
+type: software
+license: MIT
+version: 0.2.0
+date-released: 2026-12-19
+repository-code: "https://github.com/nick8592/Open-3D-Surround-View"
+authors:
+  - family-names: "Pai"
+    given-names: "Nick"
+keywords:
+  - surround-view monitor
+  - bird's-eye view
+  - fisheye calibration
+  - 3D bowl projection
+  - OpenGL shaders
+  - photometric compensation
+  - automotive computer vision
+  - education
