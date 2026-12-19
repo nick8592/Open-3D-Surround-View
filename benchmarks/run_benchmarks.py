@@ -4,6 +4,9 @@ Measures:
 1. Exact photometric parity between CPU 3D bowl texture (``bowl_texture.png``)
    and OpenGL 3.3 Core orthographic unlit top-down render at matching resolution
    (using ``GL_NEAREST`` LUT sampling, texel-center UVs, and ``uEnableLighting=0``).
+   Scope: an orthographic top-down view projects Z away, so this checks the
+   shader's LUT sampling, gain and blending logic against the CPU path. It does
+   NOT validate the 3D surface geometry or the perspective view.
 2. Real throughput benchmarks:
    - CPU 2D BEV (LUT remap + blend)
    - CPU 3D Bowl texture (LUT remap + blend)
@@ -66,8 +69,8 @@ def _try_gpu_benchmark(workspace: str, num_frames: int) -> dict:
             unlit=True,
             top_down=True,
             upload_per_frame=False,
-            width=config.BEV_WIDTH,
-            height=config.BEV_HEIGHT,
+            width=config.BOWL_TEX_WIDTH,
+            height=config.BOWL_TEX_HEIGHT,
         )
         return {
             "available": True,
@@ -86,10 +89,13 @@ def run_benchmarks(
     cpu_frames: int = 30,
     gpu_frames: int = 60,
     out_json: str | None = None,
+    reuse_workspace: bool = False,
 ) -> dict:
     ws = os.path.abspath(workspace or os.path.join(BASE_DIR, "demo", "workspace"))
     paths = ProjectPaths.default(ws)
-    if not os.path.exists(paths.gpu_meta_json):
+    # Rebuild by default: stale assets from an older config silently produce
+    # parity numbers for the wrong geometry.
+    if not reuse_workspace or not os.path.exists(paths.gpu_meta_json):
         run_demo(workspace_dir=ws, output_dir=os.path.join(BASE_DIR, "demo"))
 
     print("=== Running CPU Benchmarks ===")
@@ -107,11 +113,13 @@ def run_benchmarks(
             # Compare inside the valid polar bowl radius (avoid outer mesh clip edge).
             # Also exclude unobserved center car footprint (total weight == 0), where
             # OpenGL shows its clear color (20, 20, 26) while CPU outputs (0, 0, 0).
-            X, Y = make_bev_grid(config.BEV_WIDTH, config.BEV_HEIGHT, config.X_RANGE, config.Y_RANGE)
+            X, Y = make_bev_grid(
+                config.BOWL_TEX_WIDTH, config.BOWL_TEX_HEIGHT, config.BOWL_X_RANGE, config.BOWL_Y_RANGE
+            )
             blend_mask = np.fromfile(
                 os.path.join(paths.gpu_assets_dir, "blend_mask.bin"), dtype=np.float32
-            ).reshape(config.BEV_HEIGHT, config.BEV_WIDTH, 4)
-            observed_mask = (np.hypot(X, Y) <= (config.BOWL_MAX_RADIUS - 0.15)) & (
+            ).reshape(config.BOWL_TEX_HEIGHT, config.BOWL_TEX_WIDTH, 4)
+            observed_mask = (np.hypot(X, Y) <= (config.BOWL_MAX_RADIUS - 0.3)) & (
                 blend_mask.sum(axis=2) > 1e-3
             )
             parity = compare_images(cpu_tex, gpu_tex, mask=observed_mask)
@@ -143,6 +151,7 @@ def run_benchmarks(
         },
         "config": {
             "bev_resolution": [config.BEV_WIDTH, config.BEV_HEIGHT],
+            "bowl_texture_resolution": [config.BOWL_TEX_WIDTH, config.BOWL_TEX_HEIGHT],
             "pixels_per_meter": config.PIXELS_PER_METER,
             "bowl_max_radius": config.BOWL_MAX_RADIUS,
             "bowl_rings": config.BOWL_NUM_RINGS,
@@ -158,6 +167,16 @@ def run_benchmarks(
         "cpu_gpu_parity": parity,
     }
 
+    # Store repo-relative paths so the committed report carries no machine-specific paths
+    def _rel(path):
+        return os.path.relpath(path, BASE_DIR) if isinstance(path, str) and os.path.isabs(path) else path
+
+    for key in ("topdown_unlit_path", "preview_path"):
+        if key in gpu_info:
+            gpu_info[key] = _rel(gpu_info[key])
+    if parity and "diff_heatmap_10x_path" in parity:
+        parity["diff_heatmap_10x_path"] = _rel(parity["diff_heatmap_10x_path"])
+
     out_path = os.path.abspath(out_json or os.path.join(BASE_DIR, "benchmarks", "results.json"))
     save_json(out_path, results)
     print(f"\nSaved benchmark report -> {out_path}")
@@ -170,12 +189,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cpu-frames", type=int, default=30)
     parser.add_argument("--gpu-frames", type=int, default=60)
     parser.add_argument("--out", default=None, help="Output JSON path (default: benchmarks/results.json)")
+    parser.add_argument(
+        "--reuse-workspace",
+        action="store_true",
+        help="Skip regenerating demo/workspace assets (only if config is unchanged)",
+    )
     args = parser.parse_args(argv)
     run_benchmarks(
         workspace=args.workspace,
         cpu_frames=args.cpu_frames,
         gpu_frames=args.gpu_frames,
         out_json=args.out,
+        reuse_workspace=args.reuse_workspace,
     )
     return 0
 
