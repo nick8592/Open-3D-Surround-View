@@ -1,7 +1,7 @@
 """Render a production-style dynamic parking maneuver in split-screen OpenGL.
 
 Combines:
-- Dynamic reverse-parking trajectory with live steering wheel sweep
+- Kinematically exact Ackermann reverse-parking trajectory into a covered bay
 - Real-time exposure shadow drift (Cam_Back dropping to 0.63x in stall shadow)
 - Live sparse OnlineGainCompensator driving shader uGain[4] per frame
 - Double-buffered PBO upload + 3D vehicle chassis + Ackermann trajectories
@@ -26,13 +26,26 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-import config
 from pipeline.bowl_3d.build_bowl import build_and_save
 from pipeline.bowl_3d.stitching_bowl import stitch_bowl
 from pipeline.gpu_render.export_gpu_assets import export_gpu_assets
 from pipeline.gpu_render.render_bowl_opengl import GPUBowlSession
 from svm.io import ProjectPaths, save_extrinsic, save_intrinsics
 from svm.synthetic import render_parking_maneuver_sequence
+
+
+def _draw_hud_pill(
+    img: np.ndarray, text: str, org: tuple[int, int], scale: float = 0.56
+) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, 1)
+    x, y = org
+    overlay = img.copy()
+    cv2.rectangle(
+        overlay, (x - 8, y - th - 6), (x + tw + 8, y + baseline + 6), (14, 18, 24), -1
+    )
+    cv2.addWeighted(overlay, 0.72, img, 0.28, 0.0, img)
+    cv2.putText(img, text, (x, y), font, scale, (235, 242, 248), 1, cv2.LINE_AA)
 
 
 def run_parking_demo(
@@ -46,9 +59,9 @@ def run_parking_demo(
     )
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    print(f"Synthesizing {num_frames}-frame reverse parking sequence...")
+    print(f"Synthesizing {num_frames}-frame Ackermann reverse-parking sequence...")
     K, D, extrinsics, seq = render_parking_maneuver_sequence(
-        num_frames=num_frames, img_w=640, img_h=480
+        num_frames=num_frames, img_w=800, img_h=600
     )
 
     with tempfile.TemporaryDirectory(prefix="svm_parking_") as tmp:
@@ -75,6 +88,7 @@ def run_parking_demo(
             use_pbo=True,
             online_gain=True,
             show_car=True,
+            topdown_half_extent_m=6.0,
         ) as sess:
             for item in seq:
                 sess.draw_frame(
@@ -86,17 +100,18 @@ def run_parking_demo(
                     reverse=True,
                 )
                 bgr = sess.read_bgr()
-                # Subtle HUD banner showing live steering angle & online rear gain
+                half_w = width // 2
+                cv2.line(bgr, (half_w, 0), (half_w, height), (48, 56, 68), 2)
+
                 rear_g = float(sess.gain_tracker.gains["Cam_Back"][0]) if sess.gain_tracker else 1.0
-                cv2.putText(
+                _draw_hud_pill(bgr, "360 TOP-DOWN (AVM)", (20, 30), scale=0.54)
+                _draw_hud_pill(bgr, "3D BOWL CHASE + ACKERMANN", (half_w + 20, 30), scale=0.54)
+                _draw_hud_pill(
                     bgr,
-                    f"Steer: {item['steering_deg']:+5.1f} deg | Cam_Back Exp: {item['exposures']['Cam_Back']:.2f}x -> Online Gain: {rear_g:.2f}x",
-                    (20, 32),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (235, 242, 248),
-                    2,
-                    cv2.LINE_AA,
+                    f"GEAR: R  |  Steer: {item['steering_deg']:+5.1f} deg  |  "
+                    f"Cam_Back Exp: {item['exposures']['Cam_Back']:.2f}x -> Online Gain: {rear_g:.2f}x",
+                    (20, height - 18),
+                    scale=0.52,
                 )
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 pil_frames.append(Image.fromarray(cv2.resize(rgb, (960, 480))))

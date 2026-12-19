@@ -266,6 +266,7 @@ class GPUBowlSession:
         online_gain: bool = False,
         online_gain_per_channel: bool = False,
         show_car: bool = False,
+        topdown_half_extent_m: Optional[float] = None,
     ) -> None:
         self.paths = ProjectPaths.default(data_dir)
         if not os.path.exists(self.paths.gpu_meta_json):
@@ -287,6 +288,9 @@ class GPUBowlSession:
         self.unlit = bool(unlit)
         self.use_pbo = bool(use_pbo)
         self.show_car = bool(show_car)
+        self.topdown_half_extent_m = (
+            float(topdown_half_extent_m) if topdown_half_extent_m is not None else None
+        )
 
         self.gain_tracker: Optional[OnlineGainCompensator] = None
         if online_gain or online_gain_per_channel:
@@ -529,8 +533,12 @@ class GPUBowlSession:
         if mode == "topdown":
             model = glm.rotate(glm.mat4(1.0), glm.radians(90.0), glm.vec3(0.0, 0.0, 1.0))
             view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, 0.0, -100.0))
-            half_x = 0.5 * (self.bowl_x_range[1] - self.bowl_x_range[0])
-            half_y = 0.5 * (self.bowl_y_range[1] - self.bowl_y_range[0])
+            if self.topdown_half_extent_m is not None:
+                half_x = self.topdown_half_extent_m
+                half_y = self.topdown_half_extent_m
+            else:
+                half_x = 0.5 * (self.bowl_x_range[1] - self.bowl_x_range[0])
+                half_y = 0.5 * (self.bowl_y_range[1] - self.bowl_y_range[0])
             grid_aspect = half_y / max(half_x, 1e-6)
             if abs(aspect - grid_aspect) > 1e-3:
                 if aspect >= grid_aspect:
@@ -542,8 +550,8 @@ class GPUBowlSession:
 
         if mode == "chase":
             model = glm.mat4(1.0)
-            eye = glm.vec3(-1.15 * self.bowl_radius, 0.35 * self.bowl_radius, 0.72 * self.bowl_radius)
-            view = glm.lookAt(eye, glm.vec3(0.5, 0.0, 0.3), glm.vec3(0.0, 0.0, 1.0))
+            eye = glm.vec3(-0.88 * self.bowl_radius, 0.14 * self.bowl_radius, 0.58 * self.bowl_radius)
+            view = glm.lookAt(eye, glm.vec3(-1.1, 0.0, 0.20), glm.vec3(0.0, 0.0, 1.0))
             projection = glm.perspective(
                 glm.radians(46.0), aspect, 0.1, 10.0 * self.bowl_radius + 100.0
             )
