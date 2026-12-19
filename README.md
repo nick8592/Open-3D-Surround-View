@@ -87,7 +87,7 @@ See [`docs/06_experiments_and_ablations.md`](docs/06_experiments_and_ablations.m
 | **Gain & white-balance compensation** (`0.74×–1.32×` + BGR drift) | Overlap MAE reduced `31.23 → 7.68 / 255` (**−75.4%**), SSIM `0.815 → 0.901` |
 | **Blending trade-off** (fixed region, 5 methods) | No method wins both axes: `radial` has the least visible seam but ghosts on 90% of disagreeing pixels; `hard_seam` never ghosts but shows the full exposure step |
 | **Configured bowl vs. flat BEV** (ray-traced) | Pole top (h = 0.5 m, d = 6 m, front): `6.52 m → 0.47 m` displacement; no change inside the flat floor; ground points on the wall pulled inward by up to `2.9 m` at 8 m |
-| **Online sparse gain tracking** (24-frame shadow sweep) | Rear overlap MAE at final frame (`0.63×` shadow): static Frame-0 gain `22.22` → **online gain `9.43 / 255`** |
+| **Online sparse gain tracking** (24-frame shadow sweep) | Rear overlap MAE at final frame (`0.63×` shadow): static Frame-0 gain `26.56` → **online gain `21.56 / 255`** (sequence mean `15.65 → 12.53`) |
 | **Photometric field drift self-calib** (1°–1.5° bumped mounts) | Rotation error `1.696° → 0.489°`, overlap MAE `22.44 → 8.84 / 255`, SSIM `0.510 → 0.774` |
 | **Arc-length bowl UVs** (`steepness=0.35`, `r=9.0 m`) | Rim wall texel density `6.85 → 14.45 px/m` (**2.11×** higher surface resolution) |
 | **Fixed-point runtime LUT** (1000×1000 bowl, Exp. 8) | vs. float32: `68.7 dB`, max `1 LSB`; memory `13.0 → 7.0 MB/camera`; C++ runtime **bit-exact**, `16.0 ms` (1 thread) / `3.6 ms` (8 threads) |
