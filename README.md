@@ -48,9 +48,24 @@ python3 experiments/run_ablation_suite.py
 # Measure CPU/GPU throughput (including PBO, online gain, float16) and shader parity
 python3 benchmarks/run_benchmarks.py
 
-# Run unit & integration test suite (61 tests)
+# Run unit & integration test suite (89 tests; C++ parity tests need cmake)
 pytest -v
 ```
+
+### 4. Production Runtime: Fixed-Point Package, Health Monitoring & C++ (v0.5)
+```bash
+# Build a calibration-bound fixed-point runtime package (lut.svmlut + manifest.json)
+python3 pipeline/runtime/build_runtime_package.py --data-dir demo/workspace --surface bowl
+
+# Build the dependency-free C++17 runtime (bit-exact with the NumPy reference)
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build -j
+
+# Experiment 8: fault injection (black/frozen/missing/saturated/desync), latency & false positives
+python3 experiments/run_fault_injection.py
+```
+See [`docs/07_production_runtime.md`](docs/07_production_runtime.md) for the
+specification, the degraded-mode state machine, and an explicit table of what
+a real production program would still need.
 
 ---
 
@@ -75,6 +90,8 @@ See [`docs/06_experiments_and_ablations.md`](docs/06_experiments_and_ablations.m
 | **Online sparse gain tracking** (24-frame shadow sweep) | Rear overlap MAE at final frame (`0.63×` shadow): static Frame-0 gain `22.22` → **online gain `9.43 / 255`** |
 | **Photometric field drift self-calib** (1°–1.5° bumped mounts) | Rotation error `1.696° → 0.489°`, overlap MAE `22.44 → 8.84 / 255`, SSIM `0.510 → 0.774` |
 | **Arc-length bowl UVs** (`steepness=0.35`, `r=9.0 m`) | Rim wall texel density `6.85 → 14.45 px/m` (**2.11×** higher surface resolution) |
+| **Fixed-point runtime LUT** (1000×1000 bowl, Exp. 8) | vs. float32: `68.7 dB`, max `1 LSB`; memory `13.0 → 7.0 MB/camera`; C++ runtime **bit-exact**, `16.0 ms` (1 thread) / `3.6 ms` (8 threads) |
+| **Fault injection** (Exp. 8, 340 frames, 6 injected faults) | Every fault detected within the 3-frame debounce (FROZEN: 5 frames) and recovered after 15; **0 false faults** in 4,800 clean camera-frames (noise, dark garage, exposure drift) |
 | **CPU ↔ GPU shader parity** (`Apple M1 Pro`, `643,996 px`, top-down unlit) | `float32`: `PSNR = 65.02 dB`, `SSIM = 0.99975`; `float16`: `PSNR = 46.25 dB`, `SSIM = 0.99900` |
 
 ![Blending Strategy Comparison](docs/images/experiments/blending_comparison.png)
@@ -103,6 +120,7 @@ Measured on **Apple M1 Pro** (`4 × 1920×1536` cameras, `1000×1000` LUT/BEV, `
 4. **Evaluation Metrics & Diagnostics:** [`docs/04_evaluation_metrics.md`](docs/04_evaluation_metrics.md) → [`svm/metrics.py`](svm/metrics.py) & [`pipeline/bev_2d/evaluate_bev.py`](pipeline/bev_2d/evaluate_bev.py)
 5. **OpenGL 3.3 Core Shaders & Parity:** [`docs/05_gpu_rendering_pipeline.md`](docs/05_gpu_rendering_pipeline.md) → [`pipeline/gpu_render/`](pipeline/gpu_render/)
 6. **Reproducible Experiments & Ablations:** [`docs/06_experiments_and_ablations.md`](docs/06_experiments_and_ablations.md) → [`experiments/run_ablation_suite.py`](experiments/run_ablation_suite.py)
+7. **Production Runtime, Health & Degradation:** [`docs/07_production_runtime.md`](docs/07_production_runtime.md) → [`svm/runtime.py`](svm/runtime.py), [`svm/health.py`](svm/health.py) & [`cpp/`](cpp/)
 
 Full file layout: [`docs/DIRECTORY_STRUCTURE.md`](docs/DIRECTORY_STRUCTURE.md).
 

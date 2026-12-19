@@ -5,12 +5,16 @@ Open-3D-Surround-View/
 ├── svm/                                  # Shared pure-function core library
 │   ├── __init__.py
 │   ├── adas.py                           # Ackermann steering kinematics, 2D/GL ribbons & 3D car proxy
+│   ├── artifacts.py                      # .svmlut binary format, CRC32, calibration-bound runtime packages
 │   ├── calibration.py                    # Chessboard, equidistant, TRF/photometric self-calib & EOL gates
 │   ├── geometry.py                       # Vehicle-center frame, BEV/arc-length bowl, normals, pads, raycast
+│   ├── health.py                         # Camera health monitor: MISSING/SIZE/BLACK/SATURATED/FROZEN/DESYNC
 │   ├── io.py                             # ProjectPaths, NPZ/XML/YAML/JSON/LUT/OBJ I/O (pickle-free archives)
+│   ├── lut_fixed.py                      # Fixed-point LUT spec + bit-exact NumPy reference composition
 │   ├── metrics.py                        # SE(3) pose errors, SSIM/PSNR/MAE, fixed-region blend metrics, parity
 │   ├── photometric.py                    # Brown-Lowe, OnlineGainCompensator, vignetting, multiband blend
 │   ├── projection.py                     # World->fisheye projection, LUTs, CPU lut/multiband composition
+│   ├── runtime.py                        # SurroundViewRuntime: NORMAL/DEGRADED/UNAVAILABLE, timing, HMI
 │   └── synthetic.py                      # Pure-Python fisheye simulator (scene, parking sequence, vignette)
 ├── pipeline/                             # Thin CLI scripts organized by stage
 │   ├── synthetic_capture/
@@ -42,8 +46,16 @@ Open-3D-Surround-View/
 │   ├── blender_render/
 │   │   ├── preview_3d_bowl.py            # Blender GUI inspector (Z-Up, X-Forward)
 │   │   └── render_cinematic.py           # Headless turntable MP4 renderer (Z-Up, X-Forward)
+│   ├── runtime/
+│   │   └── build_runtime_package.py      # Float LUTs + calibration -> lut.svmlut + manifest.json
 │   └── utils/
 │       └── generate_visuals.py           # Generates README comparison image & animation GIF
+├── cpp/                                  # Dependency-free C++17 runtime (bit-exact with svm.lut_fixed)
+│   ├── CMakeLists.txt
+│   ├── README.md                         # Build, CLI and API usage
+│   ├── include/svm/runtime.hpp           # Package/CameraLut types, load_svmlut, compose
+│   ├── src/runtime.cpp                   # CRC32-verified loader, row-parallel integer composition
+│   └── tools/svm_compose.cpp             # CLI: raw BGR frames in, composed frame out, --disable, --bench
 ├── demo/
 │   ├── demo.py                           # Isolated quick-start demo (writes to demo/workspace/)
 │   ├── export_yaml.py                    # Exports calibration + images into data/sample/
@@ -52,15 +64,18 @@ Open-3D-Surround-View/
 │   ├── run_benchmarks.py                 # CPU vs. GPU FPS + orthographic unlit parity verification
 │   └── results.json                      # Recorded benchmark & parity measurements
 ├── experiments/
-│   ├── run_ablation_suite.py             # Blender-free 4-experiment quantitative ablation runner
-│   └── results.json                      # Recorded ablation metrics
+│   ├── run_ablation_suite.py             # Blender-free quantitative ablation runner (Exp. 1-7)
+│   ├── results.json                      # Recorded ablation metrics
+│   ├── run_fault_injection.py            # Exp. 8: runtime fault injection, latency, false positives, C++ bench
+│   └── fault_injection_results.json      # Recorded Exp. 8 metrics
 ├── tests/
 │   ├── test_calibration_and_projection.py
 │   ├── test_geometry.py
 │   ├── test_photometric_and_gpu.py
 │   ├── test_research_modules.py
 │   ├── test_v03_validity.py              # Bowl defaults, ray tracing, seam angle, gains, blend metrics
-│   └── test_v04_production.py            # Online gain, Ackermann, arc-length UV, self-calib, EOL, float16
+│   ├── test_v04_production.py            # Online gain, Ackermann, arc-length UV, self-calib, EOL, float16
+│   └── test_v05_runtime.py               # Fixed point, packages, health, state machine, C++ bit-exactness
 ├── docs/
 │   ├── 01_camera_calibration.md          # Coordinate frames, Kannala-Brandt model, two-stage & TRF math
 │   ├── 02_bev_2d_mapping.md              # Reverse projection, blending modes, Brown-Lowe photometry
@@ -68,6 +83,7 @@ Open-3D-Surround-View/
 │   ├── 04_evaluation_metrics.md          # Calibration/overlap/seam/parity metrics + sample MAE analysis
 │   ├── 05_gpu_rendering_pipeline.md      # OpenGL data layout, filtering rules, parity & FPS benchmarks
 │   ├── 06_experiments_and_ablations.md   # Reproducible experiment reports & figures
+│   ├── 07_production_runtime.md          # Fixed-point spec, packages, health, degradation, gap to production
 │   ├── DIRECTORY_STRUCTURE.md            # This file
 │   ├── references.bib                    # BibTeX citations
 │   └── images/
@@ -75,7 +91,7 @@ Open-3D-Surround-View/
 ├── data/
 │   └── sample/                           # Bundled pre-calibrated 4-camera fisheye dataset (1920x1536)
 ├── scenes/                               # Blender 3.6 LTS scenes (calib_intrinsic, svm_v1, svm_square)
-├── .github/workflows/ci.yml              # Pytest + bash syntax CI
+├── .github/workflows/ci.yml              # C++ build (-Werror) + pytest + bash syntax CI
 ├── CITATION.cff                          # Machine-readable academic citation metadata
 ├── config.py                             # Single source of truth for vehicle, BEV, bowl & blend params
 ├── pyproject.toml                        # Packaging metadata, pytest/black/isort config
