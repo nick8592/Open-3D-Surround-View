@@ -4,7 +4,7 @@ title: "Open-3D-Surround-View"
 abstract: "An open-source, end-to-end Python and OpenGL pipeline for equidistant fisheye camera calibration, 2D Bird's-Eye View stitching, photometric gain and multi-band blending, C^1 rounded-rectangle 3D bowl rendering, and reproducible ablation experiments for research and education."
 type: software
 license: MIT
-version: 0.4.0
+version: 0.5.0
 date-released: 2026-12-19
 repository-code: "https://github.com/nick8592/Open-3D-Surround-View"
 authors:
