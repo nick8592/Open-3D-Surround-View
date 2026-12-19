@@ -48,6 +48,10 @@ Y_RANGE = (-5.0, 5.0)  # Meters: (-Y right .. +Y left)
 BEV_WIDTH = int(round((Y_RANGE[1] - Y_RANGE[0]) * PIXELS_PER_METER))
 BEV_HEIGHT = int(round((X_RANGE[1] - X_RANGE[0]) * PIXELS_PER_METER))
 
+# Vehicle variant id written into runtime packages (svm.artifacts). A package
+# built for one variant is refused by a runtime configured for another.
+VEHICLE_ID = "demo-sedan-v1"
+
 # Car Dimensions (for UI overlay, ADAS trajectories, and 3D vehicle proxy)
 CAR_LENGTH = 4.8  # Meters along X (forward)
 CAR_WIDTH = 1.9   # Meters along Y (left/right)
