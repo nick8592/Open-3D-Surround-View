@@ -1,49 +1,74 @@
 """
 config.py
 
-Central configuration file for Open-3D-Surround-View.
-Adjust these parameters to change the dimensions, resolution, or projection curves of your vehicle.
+Central configuration for Open-3D-Surround-View.
+Adjust these parameters to change vehicle dimensions, BEV resolution,
+3D bowl geometry, or blending behavior.
+
+Coordinate convention:
+- Vehicle-center ground-plane frame aligned with ISO 8855 axes:
+  +X Forward, +Y Left, +Z Up, origin (0, 0, 0) at vehicle center on ground (Z = 0).
+  (Note: Formal ISO 8855 places the reference origin on the rear axle or vehicle
+   datum; see docs/01_camera_calibration.md for exact discussion.)
 """
 
-# Intrinsic Calibration
-INTRINSIC_CALIB_SQUARE_SIZE = 0.25 # Meters
-INTRINSIC_CALIB_PATTERN_W = 7
-INTRINSIC_CALIB_PATTERN_H = 7
-
-# Extrinsic Calibration
-EXTRINSIC_CALIB_SQUARE_SIZE = 0.25 # Meters (size of each square in the calibration pattern)
-EXTRINSIC_CALIB_PATTERN_W = 7 # Number of inner corners along the width (X direction in image)
-EXTRINSIC_CALIB_PATTERN_H = 5 # Number of inner corners along the height (Y direction in image)
-
-CALIB_PAD_CENTER = { # Meters from the car center to the center of the calibration pad in the real world
-    "Cam_Front": (3.5, 0), 
-    "Cam_Back": (-3.5, 0),
-    "Cam_Left": (0, 2),
-    "Cam_Right": (0, -2),
+# Camera ordering used across calibration, stitching, and GPU export
+CAMERA_NAMES = ("Cam_Front", "Cam_Left", "Cam_Back", "Cam_Right")
+SAMPLE_CAMERA_MAP = {
+    "front": "Cam_Front",
+    "left": "Cam_Left",
+    "back": "Cam_Back",
+    "right": "Cam_Right",
 }
 
-# SVM Resolution and Scale
+# Intrinsic Calibration
+INTRINSIC_CALIB_SQUARE_SIZE = 0.25  # Meters
+INTRINSIC_CALIB_PATTERN_W = 7       # Inner corners along pattern X
+INTRINSIC_CALIB_PATTERN_H = 7       # Inner corners along pattern Y
+
+# Extrinsic Calibration
+EXTRINSIC_CALIB_SQUARE_SIZE = 0.25  # Meters
+EXTRINSIC_CALIB_PATTERN_W = 7       # Inner corners along image width
+EXTRINSIC_CALIB_PATTERN_H = 5       # Inner corners along image height
+
+# Meters from the vehicle-center origin (0, 0, 0) to each calibration pad center
+CALIB_PAD_CENTER = {
+    "Cam_Front": (3.5, 0.0),
+    "Cam_Back": (-3.5, 0.0),
+    "Cam_Left": (0.0, 2.0),
+    "Cam_Right": (0.0, -2.0),
+}
+
+# SVM Resolution and Physical Ground Coverage
 PIXELS_PER_METER = 100
-BEV_WIDTH = 1000  # 10m x 10m area
-BEV_HEIGHT = 1000
+X_RANGE = (-5.0, 5.0)  # Meters: (-X rear/bottom .. +X front/top)
+Y_RANGE = (-5.0, 5.0)  # Meters: (-Y right .. +Y left)
 
-# Mapping Range (Physical Ground Coverage)
-X_RANGE = (-5.0, 5.0)  # Meters (from bottom to top of image)
-Y_RANGE = (-5.0, 5.0)  # Meters (from right to left of image)
+# Derived dimensions (single source of truth so width/range/scale never drift)
+BEV_WIDTH = int(round((Y_RANGE[1] - Y_RANGE[0]) * PIXELS_PER_METER))
+BEV_HEIGHT = int(round((X_RANGE[1] - X_RANGE[0]) * PIXELS_PER_METER))
 
-# Car Dimensions (For UI Overlay and masking)
-CAR_LENGTH = 4.8  # Meters
-CAR_WIDTH = 1.9   # Meters
-DRAW_CAR_MASK = False # Whether to draw the car mask bounding box over the final BEV map
+# Car Dimensions (for optional UI overlay and masking)
+CAR_LENGTH = 4.8  # Meters along X (forward)
+CAR_WIDTH = 1.9   # Meters along Y (left/right)
+DRAW_CAR_MASK = False
 
-# 3D Bowl Specific Parameters
-BOWL_MAX_RADIUS = 4.8  # Tightly clip the 3D mesh to the valid camera coverage area
-BOWL_NUM_RINGS = 40    # Mesh fidelity: How many concentric circles make up the bowl
-BOWL_NUM_SLICES = 80   # Mesh fidelity: How many pie slices around the circle
-BOWL_FLAT_RECT_X = 2.5 # Meters from origin: Defines width of the central rectangular "flat ground" zone
-BOWL_FLAT_RECT_Y = 2.5 # Meters from origin: Defines length of the central rectangular "flat ground" zone
-BOWL_FLAT_MARGIN = 1.5 # Meters of additional flat radial padding extending outward from the central rectangle before sweeping upward
-BOWL_STEEPNESS = 0.5   # Exponent/Multiplier for how fast the edges curve upwards
+# 3D Bowl Geometry Parameters (shared by build_bowl.py and stitching_bowl.py)
+# Rounded-rectangle flat ground region around the vehicle:
+#   dx = max(|X| - BOWL_FLAT_RECT_X, 0), dy = max(|Y| - BOWL_FLAT_RECT_Y, 0)
+#   r  = sqrt(dx^2 + dy^2)
+#   z  = 0 if r <= BOWL_FLAT_MARGIN else BOWL_STEEPNESS * (r - BOWL_FLAT_MARGIN)^2
+BOWL_MAX_RADIUS = 4.8    # Outer radius of the generated polar bowl mesh (meters)
+BOWL_CLIP_RADIUS = 4.9   # Alpha clip radius for 2D bowl texture preview (meters)
+BOWL_NUM_RINGS = 40      # Radial tessellation count
+BOWL_NUM_SLICES = 80     # Angular tessellation count
+BOWL_FLAT_RECT_X = 2.5   # Half-length (along forward X) of inner flat rectangle (meters)
+BOWL_FLAT_RECT_Y = 2.5   # Half-width  (along lateral Y) of inner flat rectangle (meters)
+BOWL_FLAT_MARGIN = 1.5   # Additional flat radial margin before parabolic rise (meters)
+BOWL_STEEPNESS = 0.5     # Parabolic coefficient (m^-1) controlling wall steepness
 
-# Projection Mask Tuning
-MASK_RADIUS_SCALE = 1.05  # > 1.0 reduces masking on edges, letting camera see wider
+# Projection Mask & Blending Tuning
+MASK_RADIUS_SCALE = 1.05   # > 1.0 keeps more pixels near lens boundary
+MASK_MODE = "elliptical"   # "elliptical" (matches stretched aspect ratio) or "circular"
+BLEND_MODE = "radial"      # "radial" (1 - r^2) or "seam_feather" (angular seam band)
+SEAM_FEATHER_DEG = 15.0    # Half-width of angular feather band when BLEND_MODE == "seam_feather"
