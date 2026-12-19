@@ -33,6 +33,7 @@ import config
 from demo.demo import run_demo
 from pipeline.bev_2d.render_bev import render_bev
 from pipeline.bowl_3d.render_bowl import render_bowl
+from pipeline.gpu_render.export_gpu_assets import export_gpu_assets
 from svm.geometry import make_bev_grid
 from svm.io import ProjectPaths, save_json
 from svm.metrics import compare_images
@@ -63,6 +64,27 @@ def _try_gpu_benchmark(workspace: str, num_frames: int) -> dict:
             width=1280,
             height=720,
         )
+        pbo_res = render_gpu_bowl(
+            data_dir=workspace,
+            num_frames=num_frames,
+            unlit=False,
+            top_down=False,
+            upload_per_frame=True,
+            use_pbo=True,
+            width=1280,
+            height=720,
+        )
+        online_res = render_gpu_bowl(
+            data_dir=workspace,
+            num_frames=num_frames,
+            unlit=False,
+            top_down=False,
+            upload_per_frame=True,
+            use_pbo=True,
+            online_gain=True,
+            width=1280,
+            height=720,
+        )
         topdown_res = render_gpu_bowl(
             data_dir=workspace,
             num_frames=5,
@@ -77,6 +99,8 @@ def _try_gpu_benchmark(workspace: str, num_frames: int) -> dict:
             "renderer": static_res["renderer"],
             "static_draw_fps": static_res["fps"],
             "upload_and_draw_fps": upload_res["fps"],
+            "pbo_upload_and_draw_fps": pbo_res["fps"],
+            "pbo_online_gain_fps": online_res["fps"],
             "topdown_unlit_path": topdown_res["output_path"],
             "preview_path": upload_res["output_path"],
         }
@@ -101,11 +125,16 @@ def run_benchmarks(
     print("=== Running CPU Benchmarks ===")
     _, cpu_bev_fps = render_bev(data_dir=ws, num_frames=cpu_frames)
     _, cpu_bowl_fps = render_bowl(data_dir=ws, num_frames=cpu_frames)
+    _, cpu_bowl_online_fps = render_bowl(data_dir=ws, num_frames=cpu_frames, online_gain=True)
+    _, cpu_bowl_mb_fps = render_bowl(
+        data_dir=ws, num_frames=max(8, cpu_frames // 3), blend_mode="multiband"
+    )
 
     print("\n=== Running GPU Benchmarks & CPU-GPU Parity ===")
     gpu_info = _try_gpu_benchmark(ws, num_frames=gpu_frames)
 
     parity = None
+    parity_f16 = None
     if gpu_info.get("available"):
         cpu_tex = cv2.imread(paths.bowl_texture_path)
         gpu_tex = cv2.imread(gpu_info["topdown_unlit_path"])
@@ -124,7 +153,7 @@ def run_benchmarks(
             )
             parity = compare_images(cpu_tex, gpu_tex, mask=observed_mask)
             print(
-                f"\nCPU vs GPU Parity (observed bowl interior, {parity['pixels']} px):\n"
+                f"\nCPU vs GPU Parity (float32, {parity['pixels']} px):\n"
                 f"  MAE={parity['mae_255']:.3f}/255  RMSE={parity['rmse_255']:.3f}/255  "
                 f"P99={parity['p99_abs_diff']:.1f}  Max={parity['max_abs_diff']:.1f}  "
                 f"PSNR={parity['psnr_db']:.2f} dB  SSIM={parity['ssim']:.5f}"
@@ -137,6 +166,29 @@ def run_benchmarks(
             diff_path = os.path.join(paths.gpu_debug_dir, "cpu_gpu_parity_diff_10x.png")
             cv2.imwrite(diff_path, diff_vis)
             parity["diff_heatmap_10x_path"] = diff_path
+
+            # Also verify float16 GPU LUT quantization parity, then restore float32 assets
+            from pipeline.gpu_render.render_bowl_opengl import render_gpu_bowl
+
+            export_gpu_assets(data_dir=ws, lut_precision="float16")
+            td_f16 = render_gpu_bowl(
+                data_dir=ws,
+                num_frames=3,
+                unlit=True,
+                top_down=True,
+                upload_per_frame=False,
+                width=config.BOWL_TEX_WIDTH,
+                height=config.BOWL_TEX_HEIGHT,
+            )
+            gpu_f16 = cv2.imread(td_f16["output_path"])
+            if gpu_f16 is not None and gpu_f16.shape == cpu_tex.shape:
+                parity_f16 = compare_images(cpu_tex, gpu_f16, mask=observed_mask)
+                print(
+                    f"CPU vs GPU Parity (float16, {parity_f16['pixels']} px):\n"
+                    f"  MAE={parity_f16['mae_255']:.3f}/255  RMSE={parity_f16['rmse_255']:.3f}/255  "
+                    f"PSNR={parity_f16['psnr_db']:.2f} dB  SSIM={parity_f16['ssim']:.5f}"
+                )
+            export_gpu_assets(data_dir=ws, lut_precision="float32")
 
     results = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -162,9 +214,12 @@ def run_benchmarks(
             "frames": cpu_frames,
             "bev_2d_fps": round(cpu_bev_fps, 2),
             "bowl_3d_tex_fps": round(cpu_bowl_fps, 2),
+            "bowl_3d_online_gain_fps": round(cpu_bowl_online_fps, 2),
+            "bowl_3d_multiband_fps": round(cpu_bowl_mb_fps, 2),
         },
         "gpu": gpu_info,
         "cpu_gpu_parity": parity,
+        "cpu_gpu_parity_float16": parity_f16,
     }
 
     # Store repo-relative paths so the committed report carries no machine-specific paths

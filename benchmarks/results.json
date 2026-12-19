@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-19T12:30:36Z",
+  "timestamp_utc": "2026-12-19T12:58:36Z",
   "platform": {
     "system": "Darwin",
     "release": "27.3.0",
@@ -29,14 +29,18 @@
   },
   "cpu": {
     "frames": 30,
-    "bev_2d_fps": 58.94,
-    "bowl_3d_tex_fps": 47.38
+    "bev_2d_fps": 60.41,
+    "bowl_3d_tex_fps": 46.39,
+    "bowl_3d_online_gain_fps": 16.34,
+    "bowl_3d_multiband_fps": 2.02
   },
   "gpu": {
     "available": true,
     "renderer": "Apple M1 Pro",
-    "static_draw_fps": 2589.4529763301925,
-    "upload_and_draw_fps": 78.36655797584906,
+    "static_draw_fps": 2379.830934950483,
+    "upload_and_draw_fps": 70.59722954730368,
+    "pbo_upload_and_draw_fps": 65.04097057005241,
+    "pbo_online_gain_fps": 59.220690242409106,
     "topdown_unlit_path": "demo/workspace/gpu_assets/debug/gpu_topdown.png",
     "preview_path": "demo/workspace/gpu_assets/debug/gpu_preview.png"
   },
@@ -49,5 +53,14 @@
     "psnr_db": 65.01630928173198,
     "ssim": 0.9997525215148926,
     "diff_heatmap_10x_path": "demo/workspace/gpu_assets/debug/cpu_gpu_parity_diff_10x.png"
+  },
+  "cpu_gpu_parity_float16": {
+    "pixels": 643996,
+    "mae_255": 0.12506185472011566,
+    "rmse_255": 1.2418968677520752,
+    "p99_abs_diff": 2.0,
+    "max_abs_diff": 55.0,
+    "psnr_db": 46.249092974088356,
+    "ssim": 0.9989964962005615
   }
 }

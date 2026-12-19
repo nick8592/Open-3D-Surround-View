@@ -36,9 +36,18 @@ from svm.calibration import (
     camera_position_world,
     compute_reprojection_error,
     project_fisheye_equidistant_numpy,
+    refine_extrinsics_photometric,
     solve_camera_pose,
 )
-from svm.geometry import bowl_z, get_pad_3d_points, make_bev_grid, ray_surface_intersection
+from svm.geometry import (
+    arc_length_tex_grid_to_world_3d,
+    arc_length_world_to_tex_xy,
+    bowl_surface_arc_length,
+    bowl_z,
+    get_pad_3d_points,
+    make_bev_grid,
+    ray_surface_intersection,
+)
 from svm.io import save_json
 from svm.metrics import (
     blend_evaluation_region,
@@ -51,6 +60,7 @@ from svm.metrics import (
     translation_error_m,
 )
 from svm.photometric import (
+    OnlineGainCompensator,
     apply_gain_compensation,
     blend_multiband,
     hard_seam_weights,
@@ -61,7 +71,9 @@ from svm.synthetic import (
     default_parking_obstacles,
     default_surround_rig,
     generate_synthetic_dataset,
+    make_camera_pose,
     render_fisheye_scene,
+    render_parking_maneuver_sequence,
 )
 
 OUT_IMG_DIR = os.path.join(BASE_DIR, "docs", "images", "experiments")
@@ -709,6 +721,254 @@ def experiment_4_bev_vs_bowl_parallax() -> dict:
     }
 
 
+def experiment_5_online_gain_tracking() -> dict:
+    """Evaluate OnlineGainCompensator across a 24-frame dynamic shadow parking sequence."""
+    print("[Exp 5/7] Dynamic lighting sequence: fixed vs. online gain tracking...")
+    K, D, extrinsics, seq = render_parking_maneuver_sequence(num_frames=24, img_w=640, img_h=480)
+    X, Y = make_bev_grid(320, 320, config.X_RANGE, config.Y_RANGE)
+    pts = np.stack((X, Y, np.zeros_like(X)), axis=-1)
+
+    luts = normalize_lut_weights(
+        {
+            cam: build_camera_lut(pts, K, D, extrinsics[cam][0], extrinsics[cam][1], 640, 480, cam_name=cam)
+            for cam in config.CAMERA_NAMES
+        }
+    )
+    masks = {c: luts[c]["valid_mask"] for c in config.CAMERA_NAMES}
+
+    w0 = {
+        c: cv2.remap(seq[0]["frames_bgr"][c], luts[c]["map_x"], luts[c]["map_y"], cv2.INTER_LINEAR)
+        for c in config.CAMERA_NAMES
+    }
+    static_gains = solve_gain_compensation(w0, masks, cameras=config.CAMERA_NAMES)
+    online_tracker = OnlineGainCompensator(luts, cameras=config.CAMERA_NAMES, ema_alpha=0.45)
+
+    frames_idx = []
+    mae_none, mae_static, mae_online = [], [], []
+    ratio_ideal, ratio_online = [], []
+    rear_pairs = (("Cam_Back", "Cam_Left"), ("Cam_Back", "Cam_Right"))
+
+    for item in seq:
+        f_idx = int(item["frame_idx"])
+        raw = item["frames_bgr"]
+        exps = item["exposures"]
+        g_on = online_tracker.update(raw)
+
+        warped = {
+            c: cv2.remap(raw[c], luts[c]["map_x"], luts[c]["map_y"], cv2.INTER_LINEAR)
+            for c in config.CAMERA_NAMES
+        }
+        w_st = {c: apply_gain_compensation(warped[c], static_gains[c]) for c in config.CAMERA_NAMES}
+        w_on = {c: apply_gain_compensation(warped[c], g_on[c]) for c in config.CAMERA_NAMES}
+
+        def _rear_mae(w_dict):
+            vals = []
+            for a, b in rear_pairs:
+                m = compute_overlap_metrics(w_dict[a], w_dict[b], masks[a] & masks[b], erode_px=1)["mae_255"]
+                if m is not None:
+                    vals.append(m)
+            return float(np.mean(vals))
+
+        frames_idx.append(f_idx)
+        mae_none.append(_rear_mae(warped))
+        mae_static.append(_rear_mae(w_st))
+        mae_online.append(_rear_mae(w_on))
+        ratio_ideal.append(float(exps["Cam_Front"] / exps["Cam_Back"]))
+        ratio_online.append(float(g_on["Cam_Back"][0] / g_on["Cam_Front"][0]))
+
+    print(
+        f"  Final frame (Cam_Back exp={seq[-1]['exposures']['Cam_Back']:.2f}x): "
+        f"None={mae_none[-1]:.2f}  Static={mae_static[-1]:.2f}  Online={mae_online[-1]:.2f} / 255"
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.2))
+    axes[0].plot(frames_idx, mae_none, "o--", label="No Gain Comp", linewidth=1.8)
+    axes[0].plot(frames_idx, mae_static, "s-", label="Static Frame-0 Gain (v0.3)", linewidth=2.0)
+    axes[0].plot(frames_idx, mae_online, "^-", label="Online Sparse Gain + EMA (v0.4)", linewidth=2.2)
+    axes[0].set_xlabel("Parking Sequence Frame")
+    axes[0].set_ylabel("Rear Overlap MAE (/255) ↓")
+    axes[0].set_title("Rear Overlap Mismatch Under Canopy Shadow Drift")
+    axes[0].legend(frameon=True)
+
+    axes[1].plot(frames_idx, ratio_ideal, "k--", linewidth=2.0, label="Ideal Ratio (Exp_Front / Exp_Back)")
+    axes[1].plot(frames_idx, ratio_online, "^-", color="tab:green", linewidth=2.2, label="Tracked Gain_Back / Gain_Front")
+    axes[1].set_xlabel("Parking Sequence Frame")
+    axes[1].set_ylabel("Relative Gain Ratio")
+    axes[1].set_title("Online Sparse Gain Tracking Accuracy")
+    axes[1].legend(frameon=True)
+
+    fig.suptitle("Dynamic Driving Sequence: Fixed vs. Online Gain Compensation", y=1.02, fontsize=12, fontweight="bold")
+    plt.savefig(os.path.join(OUT_IMG_DIR, "online_gain_sequence.png"))
+    plt.close(fig)
+
+    return {
+        "frames": frames_idx,
+        "rear_mae_none": mae_none,
+        "rear_mae_static": mae_static,
+        "rear_mae_online": mae_online,
+        "ideal_back_front_ratio": ratio_ideal,
+        "tracked_back_front_ratio": ratio_online,
+        "mean_mae_static": float(np.mean(mae_static)),
+        "mean_mae_online": float(np.mean(mae_online)),
+    }
+
+
+def experiment_6_photometric_self_calibration() -> dict:
+    """Recover bumped/drifted extrinsics from natural road markings without checkerboards."""
+    print("[Exp 6/7] Field drift photometric self-calibration...")
+    img_w, img_h, bev_sz = 640, 480, 420
+    K, D, ext_gt = default_surround_rig(img_w=img_w, img_h=img_h)
+    exposures = {"Cam_Front": 1.0, "Cam_Left": 1.18, "Cam_Back": 0.86, "Cam_Right": 1.08}
+    imgs = {
+        cam: render_fisheye_scene(K, D, ext_gt[cam][0], ext_gt[cam][1], img_w, img_h, exposure_scale=exposures[cam])
+        for cam in config.CAMERA_NAMES
+    }
+
+    drifted = {
+        "Cam_Front": ext_gt["Cam_Front"],
+        "Cam_Left": make_camera_pose((0.57, 1.07, 1.26), yaw_deg=91.5, pitch_deg=35.4, roll_deg=0.9),
+        "Cam_Back": make_camera_pose((-2.37, 0.02, 0.89), yaw_deg=178.8, pitch_deg=29.2, roll_deg=-0.7),
+        "Cam_Right": make_camera_pose((0.54, -1.07, 1.24), yaw_deg=-88.7, pitch_deg=32.8, roll_deg=0.8),
+    }
+
+    X, Y = make_bev_grid(bev_sz, bev_sz, config.X_RANGE, config.Y_RANGE)
+    pts = np.stack((X, Y, np.zeros_like(X)), axis=-1)
+
+    recovered = refine_extrinsics_photometric(
+        imgs, drifted, K, D, pts, cameras=config.CAMERA_NAMES, anchor_cam="Cam_Front", pose_prior_weight=0.0
+    )
+
+    def _eval_rig(ext_map):
+        luts = normalize_lut_weights(
+            {c: build_camera_lut(pts, K, D, ext_map[c][0], ext_map[c][1], img_w, img_h, cam_name=c) for c in config.CAMERA_NAMES}
+        )
+        warped = {c: cv2.remap(imgs[c], luts[c]["map_x"], luts[c]["map_y"], cv2.INTER_LINEAR) for c in config.CAMERA_NAMES}
+        gains = solve_gain_compensation(warped, {c: luts[c]["valid_mask"] for c in config.CAMERA_NAMES}, cameras=config.CAMERA_NAMES)
+        w_comp = {c: apply_gain_compensation(warped[c], gains[c]) for c in config.CAMERA_NAMES}
+        maes, ssims = [], []
+        for a, b in OVERLAP_PAIRS:
+            m = compute_overlap_metrics(w_comp[a], w_comp[b], luts[a]["valid_mask"] & luts[b]["valid_mask"], erode_px=2)
+            if m["mae_255"] is not None:
+                maes.append(m["mae_255"])
+                ssims.append(m["ssim"])
+        rot_errs = {
+            c: rotation_geodesic_error_deg(ext_map[c][0], ext_gt[c][0])
+            for c in ("Cam_Left", "Cam_Back", "Cam_Right")
+        }
+        hard_w = hard_seam_weights({c: luts[c]["weight"] for c in config.CAMERA_NAMES}, cameras=config.CAMERA_NAMES)
+        mosaic = _compose_weighted(w_comp, hard_w)
+        return {
+            "mean_overlap_mae": float(np.mean(maes)),
+            "mean_overlap_ssim": float(np.mean(ssims)),
+            "rotation_err_deg": rot_errs,
+            "mean_rot_err_deg": float(np.mean(list(rot_errs.values()))),
+            "mosaic": mosaic,
+        }
+
+    gt_eval = _eval_rig(ext_gt)
+    dr_eval = _eval_rig(drifted)
+    rc_eval = _eval_rig(recovered)
+    print(
+        f"  Drifted -> Self-Calib: mean rot err {dr_eval['mean_rot_err_deg']:.3f}° -> {rc_eval['mean_rot_err_deg']:.3f}° | "
+        f"overlap MAE {dr_eval['mean_overlap_mae']:.2f} -> {rc_eval['mean_overlap_mae']:.2f} | "
+        f"SSIM {dr_eval['mean_overlap_ssim']:.4f} -> {rc_eval['mean_overlap_ssim']:.4f}"
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.5))
+    for ax, title, res in (
+        (axes[0], f"Ground Truth\nSSIM={gt_eval['mean_overlap_ssim']:.4f}", gt_eval),
+        (axes[1], f"Bumped Mounts (1–1.5°)\nRot={dr_eval['mean_rot_err_deg']:.2f}°, MAE={dr_eval['mean_overlap_mae']:.2f}", dr_eval),
+        (axes[2], f"Photometric Self-Calib\nRot={rc_eval['mean_rot_err_deg']:.2f}°, MAE={rc_eval['mean_overlap_mae']:.2f}", rc_eval),
+    ):
+        ax.imshow(cv2.cvtColor(res["mosaic"], cv2.COLOR_BGR2RGB))
+        ax.set_title(title)
+        ax.axis("off")
+    fig.suptitle("Checkerboard-Free Field Drift Self-Calibration (Hard Seam View)", y=1.02, fontsize=12, fontweight="bold")
+    plt.savefig(os.path.join(OUT_IMG_DIR, "photometric_self_calib.png"))
+    plt.close(fig)
+
+    return {
+        "drifted": {k: v for k, v in dr_eval.items() if k != "mosaic"},
+        "self_calibrated": {k: v for k, v in rc_eval.items() if k != "mosaic"},
+        "ground_truth": {k: v for k, v in gt_eval.items() if k != "mosaic"},
+    }
+
+
+def experiment_7_arc_length_bowl_uv() -> dict:
+    """Compare planar_xy vs. arc_length bowl UV parameterization on a steep wall."""
+    print("[Exp 7/7] Bowl UV parameterization: planar_xy vs. arc_length on steep walls...")
+    steep_c = 0.35
+    flat_rx, flat_ry, flat_m, r_max = 3.0, 1.5, 1.5, 9.5
+    tex_n = 600
+    ppm = tex_n / 20.0
+
+    ys_wall = np.linspace(0.2, 9.4, 90)
+    xs_wall = np.zeros_like(ys_wall)
+    s_vals = bowl_surface_arc_length(xs_wall, ys_wall, flat_rx, flat_ry, flat_m, steep_c)
+    _, yt_arc = arc_length_world_to_tex_xy(xs_wall, ys_wall, r_max, flat_rx, flat_ry, flat_m, steep_c)
+
+    ds = np.gradient(s_vals)
+    dens_planar = np.gradient(ys_wall) * ppm / ds
+    dens_arc = np.gradient(yt_arc) * ppm / ds
+
+    img_w, img_h = 640, 480
+    K, D, ext = default_surround_rig(img_w=img_w, img_h=img_h)
+    cyls = default_parking_obstacles()[0]
+    raw_imgs = {
+        c: render_fisheye_scene(K, D, ext[c][0], ext[c][1], img_w, img_h, cylinders=cyls, show_metric_grid=True)
+        for c in config.CAMERA_NAMES
+    }
+
+    X_g, Y_g = make_bev_grid(tex_n, tex_n, (-10.0, 10.0), (-10.0, 10.0))
+    pts_planar = np.stack((X_g, Y_g, bowl_z(X_g, Y_g, flat_rx, flat_ry, flat_m, steep_c)), axis=-1)
+    pts_arc = arc_length_tex_grid_to_world_3d(X_g, Y_g, r_max, flat_rx, flat_ry, flat_m, steep_c)
+
+    def _stitch_pts(pts):
+        luts = normalize_lut_weights(
+            {c: build_camera_lut(pts, K, D, ext[c][0], ext[c][1], img_w, img_h, cam_name=c) for c in config.CAMERA_NAMES}
+        )
+        warped = {c: cv2.remap(raw_imgs[c], luts[c]["map_x"], luts[c]["map_y"], cv2.INTER_LINEAR) for c in config.CAMERA_NAMES}
+        return _compose_weighted(warped, {c: luts[c]["weight"] for c in config.CAMERA_NAMES})
+
+    tex_planar = _stitch_pts(pts_planar)
+    tex_arc = _stitch_pts(pts_arc)
+
+    print(
+        f"  Rim texel density (r=9.0m, steepness={steep_c}): "
+        f"planar_xy={dens_planar[-4]:.2f} px/m -> arc_length={dens_arc[-4]:.2f} px/m "
+        f"({dens_arc[-4]/dens_planar[-4]:.2f}x)"
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.3))
+    axes[0].imshow(cv2.cvtColor(tex_planar, cv2.COLOR_BGR2RGB))
+    axes[0].set_title("planar_xy Texture\n(Steep wall compressed at rim)")
+    axes[0].axis("off")
+
+    axes[1].imshow(cv2.cvtColor(tex_arc, cv2.COLOR_BGR2RGB))
+    axes[1].set_title("arc_length Texture\n(Proportional 3D surface allocation)")
+    axes[1].axis("off")
+
+    axes[2].plot(ys_wall, dens_planar, linewidth=2.2, label="planar_xy (drops as 1/√(1+Z'²))")
+    axes[2].plot(ys_wall, dens_arc, "--", linewidth=2.2, label="arc_length (uniform on 3D surface)")
+    axes[2].axvline(flat_ry + flat_m, color="gray", linestyle=":", label="wall starts")
+    axes[2].set_xlabel("Lateral World Coordinate |Y| (m)")
+    axes[2].set_ylabel("Surface Resolution (texels / m of 3D arc)")
+    axes[2].set_title(f"Steep Wall Texel Density (c = {steep_c} m⁻¹)")
+    axes[2].legend(frameon=True, fontsize=8)
+
+    fig.suptitle("3D Bowl UV Parameterization: Preserving Resolution on Steep Walls", y=1.02, fontsize=12, fontweight="bold")
+    plt.savefig(os.path.join(OUT_IMG_DIR, "arc_length_bowl_uv.png"))
+    plt.close(fig)
+
+    return {
+        "steepness": steep_c,
+        "planar_rim_texels_per_m": float(dens_planar[-4]),
+        "arc_length_rim_texels_per_m": float(dens_arc[-4]),
+        "rim_density_gain_x": float(dens_arc[-4] / dens_planar[-4]),
+        "arc_length_uniform_texels_per_m": float(np.mean(dens_arc[10:-5])),
+    }
+
+
 def main() -> int:
     os.makedirs(OUT_IMG_DIR, exist_ok=True)
     _setup_matplotlib()
@@ -720,6 +980,9 @@ def main() -> int:
         "exp2_gain_compensation": experiment_2_gain_compensation(),
         "exp3_blending_comparison": experiment_3_blending_comparison(),
         "exp4_bev_vs_bowl_parallax": experiment_4_bev_vs_bowl_parallax(),
+        "exp5_online_gain_tracking": experiment_5_online_gain_tracking(),
+        "exp6_photometric_self_calibration": experiment_6_photometric_self_calibration(),
+        "exp7_arc_length_bowl_uv": experiment_7_arc_length_bowl_uv(),
     }
     save_json(OUT_JSON_PATH, results)
     print(f"\nAll experiments complete!\n  JSON:    {OUT_JSON_PATH}\n  Figures: {OUT_IMG_DIR}")
