@@ -33,7 +33,7 @@ Each valid pixel receives a pre-normalized weight $w_k(r, c)$, normalized across
 |---|---|---|
 | `hard_seam` | Winner-take-all $\arg\max_k w_k$ | Sharpest edges, zero ghosting, but exposes exposure/alignment seams starkly. Ideal baseline. |
 | `radial` | Elliptical/circular quadratic falloff $\max(0, 1 - d^2)$ | Very smooth exposure transitions, slightly broader ghosting zone on elevated 3D objects. |
-| `seam_feather` | Angular smoothstep band $\pm\Delta\theta$ around 45° diagonals | Restricts blending to narrow diagonal corridors, reducing ghosting while staying LUT-friendly. |
+| `seam_feather` | Angular smoothstep band $\pm\Delta\theta$ around seams pointing at the vehicle corners (`SEAM_ANGLE_DEG` = atan2(W/2, L/2) ≈ 21.6°; was a fixed 45° before v0.3) | Restricts blending to narrow corridors, reducing ghosting while staying LUT-friendly. The band half-width is capped at half the narrower sector. |
 | `multiband` | 5-level Laplacian pyramid (Burt & Adelson, 1983) | Blends low frequencies broadly and high frequencies sharply, suppressing both seam lines and ghosting. |
 
 ### Elliptical vs. Circular Masking

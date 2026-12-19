@@ -8,7 +8,9 @@ Run the entire suite in one command:
 python3 experiments/run_ablation_suite.py
 ```
 
-Outputs are saved to [`experiments/results.json`](../experiments/results.json) and `docs/images/experiments/`.
+Outputs are saved to [`experiments/results.json`](../experiments/results.json) and `docs/images/experiments/`. The JSON also records the Python / NumPy / OpenCV / SciPy versions and the random seeds, because the calibration numbers depend on the OpenCV build.
+
+> **v0.3 corrections.** v0.2 of this page reported three results that did not hold up under review: a "54.9% parallax reduction" computed against an idealised wall rather than the configured bowl, a blending ranking based on a metric that rewarded blur and was measured on different regions per method, and a refinement claim of "consistent" improvement without significance testing. Experiments 1b, 3 and 4 below were redesigned and re-run; the old numbers should not be cited.
 
 ---
 
@@ -29,6 +31,8 @@ Generates 15 diverse intrinsic checkerboard views plus 4 ground-pad extrinsic vi
 | `Cam_Left` *(auto-reversed)* | 3.84 | 0.1191° | 0.1704 |
 | `Cam_Right` | 1.83 | 0.1381° | 0.2362 |
 
+> **Scope:** the dataset is noise-free and rendered with the same equidistant model the solver fits, so these numbers verify the pipeline's self-consistency (detection, ordering, two-stage solve, pose disambiguation). They are not an estimate of accuracy on a real lens. `intrinsic_stage_selected` in `results.json` records which stage was kept.
+
 > **Key Takeaway:** Two-stage fisheye calibration (`CALIB_FIX_K3 | CALIB_FIX_K4` followed by `CALIB_USE_INTRINSIC_GUESS`) completely eliminates the catastrophic divergence (`RMS > 1000 px`) we observed when optimizing all four distortion parameters from scratch with `cv2.fisheye.calibrate`.
 
 ---
@@ -39,16 +43,18 @@ Monte Carlo evaluation across **30 trials × 4 cameras** per corner-noise level 
 
 ![Extrinsic Calibration Noise Sensitivity](images/experiments/noise_ablation.png)
 
-| Noise $\sigma$ (px) | SQPNP Trans (mm) | Refined Trans (mm) | SQPNP Rot (°) | Refined Rot (°) | SQPNP Reproj (px) | Refined Reproj (px) |
-|---:|---:|---:|---:|---:|---:|---:|
-| 0.00 | 0.00 | 0.00 | 0.000° | 0.000° | 0.000 | 0.000 |
-| 0.25 | 1.73 | **1.57** | 0.061° | **0.056°** | 0.300 | **0.299** |
-| 0.50 | 3.63 | **3.40** | 0.129° | **0.123°** | 0.610 | **0.607** |
-| 1.00 | 6.95 | **6.69** | 0.242° | **0.235°** | 1.198 | **1.192** |
-| 1.50 | 10.53 | **10.02** | 0.380° | **0.365°** | 1.826 | **1.818** |
-| 2.00 | 15.41 | **13.77** | 0.555° | **0.506°** | 2.400 | **2.387** |
+Each (trial, camera) pair is one paired sample (n = 120 per noise level). The table reports mean ± sample std of the camera-centre error, the 95% CI of the paired difference (refined − SQPNP), and the Wilcoxon signed-rank p-value.
 
-Direct non-linear refinement on the raw fisheye image plane consistently outperforms undistorted-plane SQPNP across every noise level (reducing camera-center error by **~10.6%** at $\sigma = 2.0\text{ px}$).
+| Noise $\sigma$ (px) | SQPNP trans (mm) | Refined trans (mm) | Paired diff 95% CI (mm) | Wilcoxon p (trans) | Wilcoxon p (rot) |
+|---:|---:|---:|---:|---:|---:|
+| 0.00 | 0.00 | 0.00 | — | — (identical) | — |
+| 0.25 | 1.73 ± 0.91 | 1.57 ± 0.83 | [−0.24, −0.09] | 2.6e−5 | 3.4e−4 |
+| 0.50 | 3.63 ± 1.74 | 3.40 ± 1.64 | [−0.38, −0.08] | 0.010 | 0.036 |
+| 1.00 | 6.95 ± 4.14 | 6.69 ± 3.83 | [−0.55, +0.03] | 0.057 | 0.071 |
+| 1.50 | 10.53 ± 5.84 | 10.02 ± 5.12 | [−1.06, +0.04] | 0.033 | 0.090 |
+| 2.00 | 15.41 ± 8.71 | 13.77 ± 7.56 | [−2.34, −0.93] | 2.3e−5 | 3.1e−4 |
+
+**Reading the result.** Refinement lowers the mean error at every noise level, but the effect is small relative to the trial-to-trial spread and is **not significant at σ = 1.0 px** (CI crosses zero, p = 0.057), nor for rotation at σ ∈ {1.0, 1.5}. The ~10.6% reduction at σ = 2.0 px is significant. The mean reprojection error also drops, but that is expected by construction (the refinement minimises exactly that residual), so it is not evidence on its own.
 
 ---
 
@@ -61,34 +67,62 @@ Applies realistic independent auto-exposure (`0.74× – 1.32×`) and BGR white-
 | Method | Overlap MAE (/255) | PSNR (dB) | SSIM | Hard-Seam Ratio |
 |---|---:|---:|---:|---:|
 | No Compensation | 31.23 | 18.06 | 0.8153 | 1.43× |
-| Scalar Luminance Gain (`--gain-comp`) | 9.22 | 25.66 | 0.8983 | 0.96× |
-| **Per-Channel BGR Gain (`--gain-comp-per-channel`)** | **7.60** | **26.05** | **0.9008** | **0.93×** |
+| Scalar Luminance Gain (`--gain-comp`) | 9.30 | 25.62 | 0.8986 | 0.96× |
+| **Per-Channel BGR Gain (`--gain-comp-per-channel`)** | **7.68** | **26.03** | **0.9006** | **0.93×** |
 
-Scalar gain compensation removes **70.5%** of overlap intensity mismatch; extending to per-channel BGR gains further resolves the color-temperature tint (**75.7%** total MAE reduction).
+Scalar gain compensation removes **70.2%** of overlap intensity mismatch; extending to per-channel BGR gains further resolves the color-temperature tint (**75.4%** total MAE reduction).
 
----
-
-## Experiment 3: Blending Strategy Comparison
-
-Evaluates four blending strategies under mild exposure drift (`0.85× – 1.22×`) with four **1.5 m vertical red/white bollards** placed directly in the camera overlap corners:
-
-![Blending Strategy Comparison](images/experiments/blending_comparison.png)
-
-| Blend Mode | Seam Grad | Interior Grad | Seam/Interior Ratio | Visual Behavior on Corner Bollard |
-|---|---:|---:|---:|---|
-| `hard_seam` | 50.58 | 41.29 | 1.225× | Sharp single bollard, visible diagonal exposure step |
-| `radial` | 34.75 | 40.63 | **0.855×** | Smooth exposure, **double-vision ghosted bollard** |
-| `seam_feather` (±12°) | 37.96 | 40.56 | 0.936× | Smooth narrow transition, single bollard |
-| `multiband` (5-level) | 39.17 | 41.36 | 0.947× | Smooth low-frequency exposure **and** sharp single bollard |
+Since v0.3 the solved gains are stored in each LUT (`gain` field) and exported to the GPU (`camera_gains_rgb` → `uGain[4]`), so compensation applies to every real-time frame on both the CPU and GPU paths. In v0.2 they only affected the static preview texture. The gains are solved once at stitching time; per-frame re-estimation for changing exposure is not implemented.
 
 ---
 
-## Experiment 4: 2D BEV vs. 3D Bowl Parallax Distortion
+## Experiment 3: Blending Trade-off — Seam Visibility vs. Ghosting
 
-Compares the flat $Z = 0$ plane projection against the parabolic $C^1$ bowl wall ($c = 0.5\text{ m}^{-1}$) on the same parking scene with 1.5 m bollards and 1.1 m side obstacles:
+Every method is evaluated on **one fixed region**: pixels seen by at least two cameras, eroded by 2 px (`svm.metrics.blend_evaluation_region`). Two scenes isolate the two failure modes:
+
+- **Photometric scene** — ground only, per-camera exposure `0.85×–1.22×`. The reference is the same ground rendered with unit exposure (all views agree there).
+  - *Seam visibility* = gradient of the photometric **error field** $E = I_{\text{blend}} - I_{\text{ref}}$ after a σ = 3 px Gaussian (`error_field_gradient`). Scene content cancels in $E$, so blurring the image is not rewarded; a hard exposure step is.
+  - *Fidelity* = MAE against the reference.
+- **Geometric scene** — four 1.5 m bollards and two parked boxes, no exposure drift.
+  - *Ghosting* = among pixels where the contributing views disagree (> 30/255), the fraction whose output matches **none** of those views (> 15/255 from each) (`ghost_fraction`).
+
+![Blending trade-off](images/experiments/blending_comparison.png)
+
+| Blend mode | Error-gradient p99 ↓ | Error-gradient mean ↓ | MAE vs. ref ↓ | Ghost fraction ↓ |
+|---|---:|---:|---:|---:|
+| `hard_seam` | 2.99 | 0.400 | 10.17 | **0.000** |
+| `radial` (1 − r²) | **1.20** | **0.155** | **4.64** | 0.903 |
+| `seam_feather`, 45° seams (v0.2 default) | 2.18 | 0.300 | 7.42 | 0.249 |
+| `seam_feather`, 21.6° seams (car corners, v0.3) | 2.43 | 0.363 | 10.61 | 0.028 |
+| `multiband` (5 levels) | 2.44 | 0.371 | 9.53 | 0.082 |
+
+![Trade-off scatter](images/experiments/blending_tradeoff.png)
+
+**Reading the result.** No method wins both axes. Wide blending (`radial`) hides exposure differences best but mixes views almost everywhere they disagree, which produces the double bollard in the bottom row. `hard_seam` never ghosts but shows the full exposure step. The narrow-band methods sit in between; `multiband` and car-corner `seam_feather` give low ghosting with a moderate seam. This **replaces** the v0.2 conclusion that `multiband` gives "smooth exposure and a sharp bollard": its seam visibility here is close to `hard_seam`, because the exposure difference is not removed by blending; gain compensation (Experiment 2) is what removes it.
+
+Limitations: `ghost_fraction` does not see objects that a hard seam cuts off (the bollard in the `hard_seam` crop is truncated at the seam, but that is not a "mixed" colour). The scene is synthetic with Lambertian shading.
+
+---
+
+## Experiment 4: 2D BEV vs. the Configured 3D Bowl — Ray-Traced Parallax
+
+A pole of height $h$ stands at distance $d$ from the vehicle centre on the outward axis of `Cam_Front` (camera height 0.78 m) or `Cam_Left` (1.25 m). The pole top $P$ appears where the camera ray through $P$ meets the projection surface. We intersect that ray exactly (`svm.geometry.ray_surface_intersection`) with (a) the plane $Z = 0$ and (b) the **configured** `bowl_z` from `config.py`, and report the signed radial displacement of the hit point from the pole base (positive = pushed away from the car). $h = 0$ is a plain ground point.
 
 ![2D BEV vs 3D Bowl Parallax](images/experiments/bev_vs_bowl_parallax.png)
 
-For a camera mounted at $h_{\text{cam}} = 1.25\text{ m}$ viewing an obstacle at horizontal distance $s = 2.5\text{ m}$:
-- At object height $h_{\text{obj}} = 0.50\text{ m}$, flat $Z = 0$ projection displaces the top radially by **`1.64 m`**.
-- Intersecting the same ray with the parabolic bowl wall reduces radial displacement to **`0.74 m`** (**54.9% reduction**).
+| Camera, $h$, $d$ | Flat plane (m) | Configured bowl (m) |
+|---|---:|---:|
+| Front, 0.5 m, 4 m | +2.95 | +1.78 |
+| Front, 0.5 m, 6 m | +6.52 | +0.47 |
+| Front, 1.0 m, 4 m | never hits (pole top above camera) | +4.09 |
+| Left, 0.5 m, 4 m | +1.97 | +0.66 |
+| Left, 1.0 m, 6 m | +19.80 | −0.11 |
+| Front, **ground point**, 8 m | 0.00 | **−1.99** |
+| Left, **ground point**, 8 m | 0.00 | **−2.91** |
+
+**Reading the result.**
+- Inside the flat floor (front: $d \le 4.5$ m, sides: $|y| \le 3.0$ m) the bowl and the plane are the same surface, so near objects get **no** benefit from the bowl. The gain appears only once the ray reaches the wall.
+- Beyond the wall, elevated points are displaced far less (e.g. 6.52 m → 0.47 m), and points the plane cannot show at all (above camera height) land on the wall.
+- The cost is on the ground: a ground point on the wall is pulled toward the car (−2.0 to −2.9 m at 8 m), because the wall is not where the ground is. This is the usual bowl trade-off and is the reason the flat floor is kept large enough to hold the calibration pads.
+
+v0.2 reported "−54.9%" from a ray intersected with a wall that started at the pole's base, not with the configured bowl (which was flat at that distance and only ~0.3 m high at its rim). That number is withdrawn.
