@@ -286,3 +286,103 @@ def compare_images(
         "psnr_db": psnr,
         "ssim": None if np.isnan(ssim_val) else float(ssim_val),
     }
+
+
+# ---------------------------------------------------------------------------
+# Blending evaluation on a FIXED region (v0.3)
+#
+# v0.2 measured "seam / interior gradient" on each method's own seam mask. The
+# regions differed between methods and the ratio rewards blur, so the ranking
+# was not meaningful. The helpers below evaluate every method on the same
+# region, against a reference where one exists, and measure seam visibility and
+# ghosting as two separate axes of a trade-off.
+# ---------------------------------------------------------------------------
+
+
+def blend_evaluation_region(
+    valid_masks: Dict[str, np.ndarray], erode_px: int = 2, min_views: int = 2
+) -> np.ndarray:
+    """Pixels observed by at least ``min_views`` cameras (eroded), shared by all methods."""
+    count = None
+    for m in valid_masks.values():
+        m_u8 = np.asarray(m, dtype=np.uint8)
+        count = m_u8.astype(np.int32) if count is None else count + m_u8
+    region = (count >= min_views).astype(np.uint8)
+    if erode_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
+        region = cv2.erode(region, k)
+    return region.astype(bool)
+
+
+def error_field_gradient(
+    blended: np.ndarray, reference: np.ndarray, region: np.ndarray, sigma_px: float = 3.0
+) -> Dict[str, Optional[float]]:
+    """Seam visibility measured on the photometric ERROR field ``E = blended - reference``.
+
+    Image content cancels out in ``E``, so blurring the content is not rewarded.
+    A hard exposure step at a seam gives a large ``|grad(G_sigma * E)|``; a smooth
+    transition gives a small one. Reports the mean and the 99th percentile
+    (in intensity units /255 per pixel) inside ``region``.
+    """
+    e = _to_gray_f32(blended) - _to_gray_f32(reference)
+    e = cv2.GaussianBlur(e, (0, 0), sigma_px)
+    gx = cv2.Sobel(e, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy = cv2.Sobel(e, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    g = np.sqrt(gx * gx + gy * gy)
+    vals = g[region]
+    if vals.size == 0:
+        return {"mean": None, "p99": None, "pixels": 0}
+    return {"mean": float(vals.mean()), "p99": float(np.percentile(vals, 99)), "pixels": int(vals.size)}
+
+
+def masked_mae(
+    a: np.ndarray, b: np.ndarray, region: np.ndarray
+) -> Optional[float]:
+    """Mean absolute difference over all channels inside ``region`` (intensity /255)."""
+    if not np.any(region):
+        return None
+    diff = np.abs(a.astype(np.float32) - b.astype(np.float32))
+    return float(diff[region].mean())
+
+
+def ghost_fraction(
+    blended: np.ndarray,
+    warps: Dict[str, np.ndarray],
+    valid_masks: Dict[str, np.ndarray],
+    region: np.ndarray,
+    disagree_tau: float = 30.0,
+) -> Dict[str, Optional[float]]:
+    """Fraction of view-disagreement pixels where the output matches NO input view.
+
+    At pixels where the contributing cameras disagree (max pairwise mean-abs
+    colour difference > ``disagree_tau``, e.g. parallax around a 3D object), a
+    blend that mixes views produces a colour that none of the cameras saw: a
+    ghost / double image. Hard seams score 0 here by construction, but show a
+    visible step instead, so read this together with ``error_field_gradient``.
+    """
+    cams = [c for c in warps if c in valid_masks]
+    h, w = region.shape
+    f = {c: warps[c].astype(np.float32) for c in cams}
+    v = {c: np.asarray(valid_masks[c], dtype=bool) for c in cams}
+    out = blended.astype(np.float32)
+
+    max_disagree = np.zeros((h, w), dtype=np.float32)
+    for i, a in enumerate(cams):
+        for b in cams[i + 1 :]:
+            both = v[a] & v[b]
+            d = np.abs(f[a] - f[b]).mean(axis=2)
+            max_disagree = np.where(both, np.maximum(max_disagree, d), max_disagree)
+    disagree = region & (max_disagree > disagree_tau)
+
+    min_dist = np.full((h, w), np.inf, dtype=np.float32)
+    for c in cams:
+        d = np.abs(out - f[c]).mean(axis=2)
+        min_dist = np.where(v[c], np.minimum(min_dist, d), min_dist)
+    ghost = disagree & (min_dist > 0.5 * disagree_tau)
+
+    n = int(np.count_nonzero(disagree))
+    return {
+        "disagree_pixels": n,
+        "ghost_pixels": int(np.count_nonzero(ghost)),
+        "ghost_fraction": (float(np.count_nonzero(ghost)) / n) if n else None,
+    }
