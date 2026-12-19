@@ -23,7 +23,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import config
-from svm.io import ProjectPaths, load_lut, save_json
+from svm.io import ProjectPaths, load_json, load_lut, save_json
 
 GPU_CAMERA_ORDER = (
     ("Front", "Cam_Front"),
@@ -50,17 +50,30 @@ def _infer_camera_size(
     )
 
 
-def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = True) -> dict:
+def export_gpu_assets(
+    data_dir: str | None = None,
+    prefer_eval_images: bool = True,
+    lut_precision: str = "float32",
+) -> dict:
+    if lut_precision not in ("float32", "float16"):
+        raise ValueError(f"Unsupported lut_precision: {lut_precision!r}")
+    out_dtype = np.float16 if lut_precision == "float16" else np.float32
+
     paths = ProjectPaths.default(data_dir)
     os.makedirs(paths.gpu_assets_dir, exist_ok=True)
     images_dir = paths.resolve_stitch_images_dir(prefer_eval=prefer_eval_images)
+
+    bowl_meta_path = os.path.join(paths.bowl_dir, "meta.json")
+    uv_mode = "planar_xy"
+    if os.path.exists(bowl_meta_path):
+        uv_mode = str(load_json(bowl_meta_path).get("uv_mode", "planar_xy"))
 
     weights = []
     camera_sizes = {}
     camera_gains_rgb = {}
     lut_shape = None
 
-    print(f"Exporting GPU binary assets -> {paths.gpu_assets_dir}")
+    print(f"Exporting GPU binary assets ({lut_precision}) -> {paths.gpu_assets_dir}")
     for short_name, full_name in GPU_CAMERA_ORDER:
         npz_path = os.path.join(paths.bowl_luts_dir, f"lut_bowl_{full_name}.npz")
         if not os.path.exists(npz_path):
@@ -89,21 +102,23 @@ def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = Tr
         uv_u = np.where(valid_mask, np.clip(uv_u, 0.0, 1.0), -1.0).astype(np.float32)
         uv_v = np.where(valid_mask, np.clip(uv_v, 0.0, 1.0), -1.0).astype(np.float32)
 
-        lut_bin = np.dstack((uv_u, uv_v))
+        lut_bin = np.dstack((uv_u, uv_v)).astype(out_dtype)
         out_lut = os.path.join(paths.gpu_assets_dir, f"lut_{short_name}.bin")
         lut_bin.tofile(out_lut)
 
-        clean_weight = np.where(valid_mask, weight, 0.0).astype(np.float32)
+        clean_weight = np.where(valid_mask, weight, 0.0).astype(out_dtype)
         weights.append(clean_weight)
-        print(f"  {short_name:5s}: {img_w}x{img_h} -> {out_lut}")
+        print(f"  {short_name:5s}: {img_w}x{img_h} ({lut_precision}) -> {out_lut}")
 
-    blend_mask = np.dstack(weights)  # R=Front, G=Back, B=Left, A=Right
+    blend_mask = np.dstack(weights).astype(out_dtype)  # R=Front, G=Back, B=Left, A=Right
     out_blend = os.path.join(paths.gpu_assets_dir, "blend_mask.bin")
     blend_mask.tofile(out_blend)
 
     meta = {
         "lut_width": int(blend_mask.shape[1]),
         "lut_height": int(blend_mask.shape[0]),
+        "lut_dtype": lut_precision,
+        "uv_mode": uv_mode,
         "camera_order": [short for short, _ in GPU_CAMERA_ORDER],
         "camera_names": [full for _, full in GPU_CAMERA_ORDER],
         "camera_sizes": camera_sizes,
@@ -130,8 +145,14 @@ def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = Tr
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Export binary LUT assets for OpenGL rendering.")
     parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument(
+        "--lut-precision",
+        choices=("float32", "float16"),
+        default="float32",
+        help="Binary LUT float precision (float16 halves VRAM footprint)",
+    )
     args = parser.parse_args(argv)
-    export_gpu_assets(data_dir=args.data_dir)
+    export_gpu_assets(data_dir=args.data_dir, lut_precision=args.lut_precision)
     return 0
 
 
