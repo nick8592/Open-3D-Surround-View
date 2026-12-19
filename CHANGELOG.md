@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.5.0 — Production runtime release
+
+Adds the layer a vehicle needs to *run* the surround view, not only build it:
+integer LUTs for embedded targets, calibration-bound artifacts, camera health
+monitoring with a defined degraded mode, timing budgets, and a C++ runtime.
+See `docs/07_production_runtime.md`, including an explicit table of what a real
+production program would still need (ISO 26262, MISRA, HIL, serializer
+diagnostics, ISP tuning, signed artifacts).
+
+### Added
+- **Fixed-point LUT specification (`svm/lut_fixed.py`):** int16 source pixel +
+  5-bit sub-pixel fraction, uint8 weights summing to exactly 255
+  (largest-remainder rounding), Q8.8 gains, and an integer composition rule
+  that divides by the sum of *enabled* weights, so dropping a faulty camera
+  renormalises exactly. Bit-exact NumPy reference `compose_fixed_reference`.
+  vs. float32: **68.7 dB PSNR, max 1 LSB**; LUT memory **13.0 → 7.0 MB/camera**.
+- **Runtime packages (`svm/artifacts.py`, `pipeline/runtime/build_runtime_package.py`):**
+  `lut.svmlut` binary with CRC32 trailer plus `manifest.json` with schema, tool
+  version, vehicle id, surface, geometry, and the SHA-256 fingerprint of the
+  exact calibration. Loading refuses corrupt files and packages built for
+  another calibration, vehicle, or surface.
+- **Camera health monitoring (`svm/health.py`):** MISSING, SIZE, BLACK,
+  SATURATED, FROZEN faults and DESYNC warning, with 3-frame fault debounce and
+  15-frame recovery hysteresis.
+- **Production runtime (`svm/runtime.py`):** NORMAL / DEGRADED / UNAVAILABLE
+  state machine, critical cameras, fault-blind mask (excluding the nominal
+  blind area), hatched HMI overlay and "unavailable" screen, online gain
+  frozen outside NORMAL, per-stage p50/p95/p99 latency and deadline counter.
+  1000×1000 bowl from 4 × 1280×960 cameras: **20.2 ms p50 / 22.2 ms p99**
+  per frame in Python, integer-exact to the reference.
+- **C++17 runtime (`cpp/`):** dependency-free loader and row-parallel
+  composition, **bit-exact** with the NumPy reference (all cameras, degraded
+  subsets, non-unity gains, 1–8 threads); **16.0 ms** single-thread,
+  **3.6 ms** on 8 threads; `svm_compose` CLI with `--disable` and `--bench`.
+  Built with `-Werror` in CI, and the parity tests must run there.
+- **Experiment 8 (`experiments/run_fault_injection.py`):** six injected faults
+  over 340 frames, all detected within the configured debounce and recovered
+  after 15 frames; **0 false faults** in 4,800 clean camera-frames (noise,
+  dark garage, exposure drift).
+- `config.VEHICLE_ID`, `svm.__version__`, and **28 tests** in
+  `tests/test_v05_runtime.py` (89 total).
+
 ## 0.4.0 — Production-vehicle & online-adaptation release
 
 Moves the pipeline closer to automotive production Surround-View Monitor (SVM)

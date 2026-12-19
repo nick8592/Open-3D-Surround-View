@@ -1,0 +1,200 @@
+{
+  "version": "0.4.0",
+  "setup": {
+    "cameras": "4 x 1280x960 fisheye (synthetic)",
+    "output": "1000x1000 bowl",
+    "noise_sigma": 1.5,
+    "frames": 340,
+    "health_config": {
+      "downsample": 8,
+      "max_age_ms": 100.0,
+      "sync_tolerance_ms": 25.0,
+      "black_mean": 8.0,
+      "black_p99": 24.0,
+      "saturated_level": 250,
+      "saturated_fraction": 0.85,
+      "frozen_mad": 0.02,
+      "frozen_frames": 2,
+      "fault_debounce": 3,
+      "recover_debounce": 15
+    },
+    "max_faulted_cameras": 1
+  },
+  "fixed_point_accuracy_vs_float": {
+    "psnr_db": 68.69033511135417,
+    "mae_255": 0.008791173808276653,
+    "max_abs_diff": 1.0
+  },
+  "lut_memory_bytes_per_camera": {
+    "fixed_point": 7000000,
+    "float32": 13000000,
+    "float16_gpu": 6000000
+  },
+  "fault_latency": [
+    {
+      "camera": "Cam_Left",
+      "fault": "BLACK",
+      "frames": [
+        50,
+        99
+      ],
+      "detect_latency_frames": 2,
+      "recover_latency_frames": 15,
+      "state_during_fault": "DEGRADED"
+    },
+    {
+      "camera": "Cam_Back",
+      "fault": "FROZEN",
+      "frames": [
+        120,
+        169
+      ],
+      "detect_latency_frames": 4,
+      "recover_latency_frames": 15,
+      "state_during_fault": "DEGRADED"
+    },
+    {
+      "camera": "Cam_Right",
+      "fault": "MISSING",
+      "frames": [
+        190,
+        209
+      ],
+      "detect_latency_frames": 2,
+      "recover_latency_frames": 15,
+      "state_during_fault": "DEGRADED"
+    },
+    {
+      "camera": "Cam_Front",
+      "fault": "SATURATED",
+      "frames": [
+        230,
+        259
+      ],
+      "detect_latency_frames": 2,
+      "recover_latency_frames": 15,
+      "state_during_fault": "DEGRADED"
+    },
+    {
+      "camera": "Cam_Back",
+      "fault": "DESYNC",
+      "frames": [
+        280,
+        289
+      ],
+      "detect_latency_frames": 0,
+      "recover_latency_frames": 1,
+      "state_during_fault": "NORMAL"
+    },
+    {
+      "camera": "Cam_Left",
+      "fault": "MISSING",
+      "frames": [
+        300,
+        319
+      ],
+      "detect_latency_frames": 2,
+      "recover_latency_frames": 15,
+      "state_during_fault": "UNAVAILABLE"
+    },
+    {
+      "camera": "Cam_Right",
+      "fault": "MISSING",
+      "frames": [
+        300,
+        319
+      ],
+      "detect_latency_frames": 2,
+      "recover_latency_frames": 15,
+      "state_during_fault": "UNAVAILABLE"
+    }
+  ],
+  "false_positives": {
+    "normal_noise": {
+      "camera_frames": 1200,
+      "fault_frames": 0,
+      "warning_frames": 0
+    },
+    "high_noise": {
+      "camera_frames": 1200,
+      "fault_frames": 0,
+      "warning_frames": 0
+    },
+    "dark_garage": {
+      "camera_frames": 1200,
+      "fault_frames": 0,
+      "warning_frames": 0
+    },
+    "exposure_drift": {
+      "camera_frames": 1200,
+      "fault_frames": 0,
+      "warning_frames": 0
+    }
+  },
+  "python_runtime_latency_ms": {
+    "health_ms": {
+      "p50": 7.1001254982547835,
+      "p95": 7.354900003701914,
+      "p99": 7.4726005041156895,
+      "max": 8.261917013442144
+    },
+    "gain_ms": {
+      "p50": 0.0036875135265290737,
+      "p95": 0.004583998816087842,
+      "p99": 0.006009244534652681,
+      "max": 0.008207978680729866
+    },
+    "compose_ms": {
+      "p50": 13.037604498094879,
+      "p95": 14.449000007880386,
+      "p99": 14.934233484964352,
+      "max": 15.55262497276999
+    },
+    "total_ms": {
+      "p50": 20.18000000680331,
+      "p95": 21.584303479176015,
+      "p99": 22.196609990787692,
+      "max": 23.59745799913071
+    }
+  },
+  "python_deadline_misses": 0,
+  "cpp_runtime": {
+    "available": true,
+    "compiler_flags": "Release (-O3), C++17, no SIMD intrinsics",
+    "threads_1": {
+      "threads": 1,
+      "runs": 100,
+      "p50_ms": 16.015,
+      "p99_ms": 16.651,
+      "max_ms": 17.11
+    },
+    "threads_4": {
+      "threads": 4,
+      "runs": 100,
+      "p50_ms": 4.266,
+      "p99_ms": 4.538,
+      "max_ms": 4.591
+    },
+    "threads_8": {
+      "threads": 8,
+      "runs": 100,
+      "p50_ms": 3.63,
+      "p99_ms": 4.324,
+      "max_ms": 4.425
+    },
+    "bit_exact_vs_reference": true
+  },
+  "environment": {
+    "platform": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "python": "3.12.16",
+    "numpy": "1.26.4",
+    "opencv": "4.11.0",
+    "cpu_count": 8
+  },
+  "figures": [
+    "docs/images/experiments/fault_injection_timeline.png",
+    "docs/images/experiments/fault_injection_hmi.png"
+  ],
+  "runtime_s": 126.2
+}

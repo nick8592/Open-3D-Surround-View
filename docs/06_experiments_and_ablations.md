@@ -167,3 +167,9 @@ Compares surface texel resolution on a steep bowl wall ($c = 0.35\text{ m}^{-1}$
 
 - **`planar_xy`:** surface resolution drops with wall slope as $1/\sqrt{1 + Z'^2}$, compressing rim walls down to **`6.85 px/m`** at $r = 9.0\text{ m}$.
 - **`arc_length`:** allocates texture radius proportionally to 3D surface arc length, holding a uniform **`14.45 px/m`** across the steep wall (**`2.11×`** higher rim resolution).
+
+## Experiment 8: Production Runtime Fault Injection
+
+Run separately with `python3 experiments/run_fault_injection.py`. Method,
+results, and figures are in
+[`07_production_runtime.md` § 6](07_production_runtime.md#6-experiment-8-fault-injection).
