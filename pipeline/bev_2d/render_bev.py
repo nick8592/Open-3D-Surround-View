@@ -35,7 +35,9 @@ def render_bev(
                 f"Missing LUT for {cam}: {lut_path}. Run stitching_bev.py first."
             )
         raw = load_lut(lut_path)
-        w3 = np.stack([raw["weight"]] * 3, axis=-1).astype(np.float32)
+        # Fold the stitching-time BGR gain into a 3-channel weight so gain
+        # compensation is applied on every real-time frame at zero extra cost.
+        w3 = (raw["weight"][..., np.newaxis] * raw["gain"].reshape(1, 1, 3)).astype(np.float32)
         luts[cam] = {"map_x": raw["map_x"], "map_y": raw["map_y"], "weight": w3}
 
     frames = load_camera_images(images_dir, config.CAMERA_NAMES)
