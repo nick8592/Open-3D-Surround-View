@@ -1,0 +1,195 @@
+{
+  "exp1_end_to_end_synthetic": {
+    "image_size": [
+      960,
+      720
+    ],
+    "intrinsic_views_used": 15,
+    "intrinsic_rms_px": 0.18981882810747883,
+    "fx_err_pct": 0.06012798157797204,
+    "fy_err_pct": 0.07584546284120136,
+    "plumbline_mean_px": 0.05716266239071455,
+    "plumbline_max_px": 0.1986387073993683,
+    "extrinsic_errors": {
+      "Cam_Front": {
+        "translation_err_mm": 1.0090575213329047,
+        "rotation_err_deg": 0.09923068729743316,
+        "reproj_mean_px": 0.14098243466232935
+      },
+      "Cam_Left": {
+        "translation_err_mm": 3.8362496300484703,
+        "rotation_err_deg": 0.11910525532745246,
+        "reproj_mean_px": 0.17036892052957478
+      },
+      "Cam_Back": {
+        "translation_err_mm": 1.7181281486535118,
+        "rotation_err_deg": 0.08848830358886653,
+        "reproj_mean_px": 0.25538774468150677
+      },
+      "Cam_Right": {
+        "translation_err_mm": 1.8343011643314797,
+        "rotation_err_deg": 0.13807002449740072,
+        "reproj_mean_px": 0.23624171809828895
+      }
+    }
+  },
+  "exp1b_noise_ablation": {
+    "noise_levels_px": [
+      0.0,
+      0.25,
+      0.5,
+      1.0,
+      1.5,
+      2.0
+    ],
+    "sqpnp": {
+      "trans_mm": [
+        0.00012949606147918556,
+        1.7326949788540278,
+        3.6306599814120086,
+        6.951135314054521,
+        10.526568753672409,
+        15.406785493717345
+      ],
+      "rot_deg": [
+        5.805142092189745e-06,
+        0.061288547425714955,
+        0.12860053677825356,
+        0.24190769335508425,
+        0.3802684244028126,
+        0.5552788290514766
+      ],
+      "reproj_px": [
+        1.7097515180768274e-05,
+        0.30027269508441495,
+        0.6098073807213205,
+        1.1977856879392346,
+        1.8256928787331128,
+        2.3999967852350013
+      ]
+    },
+    "refined": {
+      "trans_mm": [
+        0.0001011907722286692,
+        1.569371939938678,
+        3.4019976029005248,
+        6.690172821114836,
+        10.016661362100816,
+        13.770521498306584
+      ],
+      "rot_deg": [
+        3.945561520217586e-06,
+        0.056378801316708894,
+        0.12257899267087427,
+        0.23472322138259058,
+        0.36538808694119707,
+        0.5061417406674865
+      ],
+      "reproj_px": [
+        5.7053363190676385e-06,
+        0.2990376302052178,
+        0.6069299881464436,
+        1.1915330590718587,
+        1.8183146373851515,
+        2.386988307002372
+      ]
+    },
+    "trials_per_camera_per_level": 30
+  },
+  "exp2_gain_compensation": {
+    "exposures": {
+      "Cam_Front": 1.0,
+      "Cam_Left": 1.32,
+      "Cam_Back": 0.74,
+      "Cam_Right": 1.15
+    },
+    "color_gains_bgr": {
+      "Cam_Front": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "Cam_Left": [
+        0.88,
+        1.02,
+        1.12
+      ],
+      "Cam_Back": [
+        1.1,
+        0.98,
+        0.88
+      ],
+      "Cam_Right": [
+        0.94,
+        1.05,
+        1.04
+      ]
+    },
+    "methods": {
+      "No Compensation": {
+        "overlap": {
+          "mae_255": 31.23172354698181,
+          "rmse_255": 34.081679821014404,
+          "psnr_db": 18.056602903929868,
+          "ssim": 0.8153492659330368,
+          "gradient_corr": 0.8582978445859045
+        },
+        "hard_seam_ratio": 1.4275363759565147
+      },
+      "Scalar Luminance Gain": {
+        "overlap": {
+          "mae_255": 9.218353509902954,
+          "rmse_255": 13.349600076675415,
+          "psnr_db": 25.659834609722644,
+          "ssim": 0.8983290940523148,
+          "gradient_corr": 0.8584114943102652
+        },
+        "hard_seam_ratio": 0.9593291111742329
+      },
+      "Per-Channel BGR Gain": {
+        "overlap": {
+          "mae_255": 7.6049134731292725,
+          "rmse_255": 12.763445377349854,
+          "psnr_db": 26.0498093406516,
+          "ssim": 0.9008165746927261,
+          "gradient_corr": 0.8585999110635234
+        },
+        "hard_seam_ratio": 0.9272767220126077
+      }
+    }
+  },
+  "exp3_blending_comparison": {
+    "hard_seam": {
+      "seam_pixels": 12114,
+      "seam_grad_mean": 50.57884979248047,
+      "interior_grad_mean": 41.28773880004883,
+      "seam_to_interior_ratio": 1.2250331760096451
+    },
+    "radial": {
+      "seam_pixels": 12114,
+      "seam_grad_mean": 34.74671173095703,
+      "interior_grad_mean": 40.632850646972656,
+      "seam_to_interior_ratio": 0.855138420704082
+    },
+    "seam_feather": {
+      "seam_pixels": 14302,
+      "seam_grad_mean": 37.963035583496094,
+      "interior_grad_mean": 40.56380844116211,
+      "seam_to_interior_ratio": 0.9358844014501636
+    },
+    "multiband": {
+      "seam_pixels": 12114,
+      "seam_grad_mean": 39.166587829589844,
+      "interior_grad_mean": 41.356422424316406,
+      "seam_to_interior_ratio": 0.947049709177963
+    }
+  },
+  "exp4_bev_vs_bowl_parallax": {
+    "h_cam_m": 1.25,
+    "distance_m": 2.5,
+    "bowl_steepness": 0.5,
+    "sample_h_0_5m_flat_displacement_m": 1.6387959866220738,
+    "sample_h_0_5m_bowl_displacement_m": 0.7395598899724931,
+    "reduction_pct": 54.8717536526989
+  }
+}
