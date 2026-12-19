@@ -265,8 +265,14 @@ def save_lut(
     weight: np.ndarray,
     valid_mask: Optional[np.ndarray] = None,
     image_size: Optional[Tuple[int, int]] = None,
+    gain: Optional[np.ndarray] = None,
 ) -> None:
-    """Save a camera stitching LUT in compressed NPZ format."""
+    """Save a camera stitching LUT in compressed NPZ format.
+
+    ``gain`` is the per-channel BGR photometric gain solved at stitching time.
+    Real-time renderers (CPU and GPU) multiply each sampled camera colour by it,
+    so gain compensation applies to every frame, not just the static preview.
+    """
     os.makedirs(os.path.dirname(lut_path), exist_ok=True)
     payload: Dict[str, np.ndarray] = {
         "map_x": np.asarray(map_x, dtype=np.float32),
@@ -277,6 +283,11 @@ def save_lut(
         payload["valid_mask"] = np.asarray(valid_mask, dtype=np.uint8)
     if image_size is not None:
         payload["image_size"] = np.array(image_size, dtype=np.int32)
+    payload["gain"] = (
+        np.ones(3, dtype=np.float32)
+        if gain is None
+        else np.broadcast_to(np.asarray(gain, dtype=np.float32).ravel(), (3,)).copy()
+    )
     np.savez_compressed(lut_path, **payload)
 
 
@@ -294,6 +305,11 @@ def load_lut(lut_path: str) -> Dict[str, np.ndarray]:
             lut["valid_mask"] = np.asarray(data["valid_mask"], dtype=bool)
         if "image_size" in data.files:
             lut["image_size"] = np.asarray(data["image_size"], dtype=np.int32)
+        lut["gain"] = (
+            np.asarray(data["gain"], dtype=np.float32).reshape(3)
+            if "gain" in data.files
+            else np.ones(3, dtype=np.float32)
+        )
     return lut
 
 
