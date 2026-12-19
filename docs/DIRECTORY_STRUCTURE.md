@@ -4,13 +4,14 @@
 Open-3D-Surround-View/
 ├── svm/                                  # Shared pure-function core library
 │   ├── __init__.py
-│   ├── calibration.py                    # Chessboard detection, equidistant model, SQPNP + TRF refinement
-│   ├── geometry.py                       # Vehicle-center frame, BEV grid, C^1 bowl surface/normals/mesh, pads
+│   ├── adas.py                           # Ackermann steering kinematics, 2D/GL ribbons & 3D car proxy
+│   ├── calibration.py                    # Chessboard, equidistant, TRF/photometric self-calib & EOL gates
+│   ├── geometry.py                       # Vehicle-center frame, BEV/arc-length bowl, normals, pads, raycast
 │   ├── io.py                             # ProjectPaths, NPZ/XML/YAML/JSON/LUT/OBJ I/O (pickle-free archives)
 │   ├── metrics.py                        # SE(3) pose errors, SSIM/PSNR/MAE, fixed-region blend metrics, parity
-│   ├── photometric.py                    # Brown-Lowe gain compensation, hard seam, multi-band Laplacian blend
-│   ├── projection.py                     # World->fisheye projection, weights, LUT normalization, composition
-│   └── synthetic.py                      # Pure-Python analytical equidistant fisheye simulator with exact GT
+│   ├── photometric.py                    # Brown-Lowe, OnlineGainCompensator, vignetting, multiband blend
+│   ├── projection.py                     # World->fisheye projection, LUTs, CPU lut/multiband composition
+│   └── synthetic.py                      # Pure-Python fisheye simulator (scene, parking sequence, vignette)
 ├── pipeline/                             # Thin CLI scripts organized by stage
 │   ├── synthetic_capture/
 │   │   ├── capture_intrinsic.py          # Blender intrinsic checkerboard sweep
@@ -31,10 +32,13 @@ Open-3D-Surround-View/
 │   │   └── render_bowl.py                # Real-time CPU 3D bowl texture benchmark
 │   ├── gpu_render/
 │   │   ├── shaders/
+│   │   │   ├── overlay.vert              # GLSL 330 Core shader for 3D sedan proxy & Ackermann ribbons
+│   │   │   ├── overlay.frag              # Directional lit / unlit overlay fragment shader
 │   │   │   ├── svm_bowl.vert             # GLSL 330 Core vertex shader (model-space overhead light)
 │   │   │   └── svm_bowl.frag             # GLSL 330 Core multi-camera LUT fragment shader (--unlit parity)
-│   │   ├── export_gpu_assets.py          # Dynamic-resolution texel-center UV binary exporter + meta.json
-│   │   └── render_bowl_opengl.py         # Headless offscreen FBO OpenGL renderer & real upload benchmark
+│   │   ├── export_gpu_assets.py          # float32/float16 texel-center UV binary exporter + meta.json
+│   │   ├── render_bowl_opengl.py         # GPUBowlSession: PBO, online gain, orbit/chase/topdown/split
+│   │   └── render_parking_demo.py        # Dynamic split-screen reverse-parking sequence GIF renderer
 │   ├── blender_render/
 │   │   ├── preview_3d_bowl.py            # Blender GUI inspector (Z-Up, X-Forward)
 │   │   └── render_cinematic.py           # Headless turntable MP4 renderer (Z-Up, X-Forward)
@@ -55,7 +59,8 @@ Open-3D-Surround-View/
 │   ├── test_geometry.py
 │   ├── test_photometric_and_gpu.py
 │   ├── test_research_modules.py
-│   └── test_v03_validity.py              # Bowl defaults, ray tracing, seam angle, gains, blend metrics
+│   ├── test_v03_validity.py              # Bowl defaults, ray tracing, seam angle, gains, blend metrics
+│   └── test_v04_production.py            # Online gain, Ackermann, arc-length UV, self-calib, EOL, float16
 ├── docs/
 │   ├── 01_camera_calibration.md          # Coordinate frames, Kannala-Brandt model, two-stage & TRF math
 │   ├── 02_bev_2d_mapping.md              # Reverse projection, blending modes, Brown-Lowe photometry
