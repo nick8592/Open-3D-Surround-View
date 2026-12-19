@@ -22,6 +22,7 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+import config
 from svm.io import ProjectPaths, load_lut, save_json
 
 GPU_CAMERA_ORDER = (
@@ -56,6 +57,7 @@ def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = Tr
 
     weights = []
     camera_sizes = {}
+    camera_gains_rgb = {}
     lut_shape = None
 
     print(f"Exporting GPU binary assets -> {paths.gpu_assets_dir}")
@@ -73,6 +75,8 @@ def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = Tr
         valid_mask = lut.get("valid_mask", weight > 0.0) & (weight > 0.0)
         img_w, img_h = _infer_camera_size(lut, images_dir, full_name)
         camera_sizes[short_name] = [img_w, img_h]
+        gain_bgr = np.asarray(lut.get("gain", np.ones(3)), dtype=np.float64).reshape(3)
+        camera_gains_rgb[short_name] = [float(v) for v in gain_bgr[::-1]]
 
         if lut_shape is None:
             lut_shape = map_x.shape
@@ -104,6 +108,10 @@ def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = Tr
         "camera_names": [full for _, full in GPU_CAMERA_ORDER],
         "camera_sizes": camera_sizes,
         "images_dir": images_dir,
+        "camera_gains_rgb": camera_gains_rgb,
+        "bowl_x_range": list(config.BOWL_X_RANGE),
+        "bowl_y_range": list(config.BOWL_Y_RANGE),
+        "bowl_max_radius": float(config.BOWL_MAX_RADIUS),
         "texel_center_offset": 0.5,
         "invalid_uv_sentinel": -1.0,
     }
