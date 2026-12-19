@@ -1,313 +1,459 @@
-import cv2
-import numpy as np
-import glfw
-from OpenGL.GL import *
-from OpenGL.GL.shaders import compileProgram, compileShader
-import glm
+"""Headless OpenGL 3.3 Core renderer for the 3D surround-view bowl.
+
+Key fixes for research/reproducibility:
+- Reads LUT dimensions and camera source directory from ``gpu_assets/meta.json``
+  instead of hardcoding 1000x1000 and ``data/sample/``.
+- Samples LUT and blendMask textures with ``GL_NEAREST`` (camera images stay
+  ``GL_LINEAR``) so invalid sentinel UVs never bleed across seams.
+- Uses proper non-premultiplied alpha blending and bowl-local overhead lighting,
+  with an ``--unlit`` mode for exact photometric comparison against CPU output.
+- Benchmarks both real per-frame texture upload (``glTexSubImage2D`` +
+  ``glFinish``) and static draw-only throughput so numbers are apples-to-apples.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
 import os
+import sys
+import time
+
+import cv2
+import glfw
+import glm
+import numpy as np
+from OpenGL.GL import (
+    GL_ARRAY_BUFFER,
+    GL_BLEND,
+    GL_CLAMP_TO_EDGE,
+    GL_COLOR_ATTACHMENT0,
+    GL_COLOR_BUFFER_BIT,
+    GL_DEPTH_ATTACHMENT,
+    GL_DEPTH_BUFFER_BIT,
+    GL_DEPTH_COMPONENT24,
+    GL_DEPTH_TEST,
+    GL_ELEMENT_ARRAY_BUFFER,
+    GL_FALSE,
+    GL_FLOAT,
+    GL_FRAGMENT_SHADER,
+    GL_FRAMEBUFFER,
+    GL_FRAMEBUFFER_COMPLETE,
+    GL_LINEAR,
+    GL_NEAREST,
+    GL_ONE_MINUS_SRC_ALPHA,
+    GL_PACK_ALIGNMENT,
+    GL_R32F,
+    GL_RED,
+    GL_RENDERBUFFER,
+    GL_RENDERER,
+    GL_RG,
+    GL_RG32F,
+    GL_RGB,
+    GL_RGB32F,
+    GL_RGBA,
+    GL_RGBA32F,
+    GL_RGBA8,
+    GL_SRC_ALPHA,
+    GL_STATIC_DRAW,
+    GL_TEXTURE0,
+    GL_TEXTURE1,
+    GL_TEXTURE2,
+    GL_TEXTURE3,
+    GL_TEXTURE4,
+    GL_TEXTURE5,
+    GL_TEXTURE6,
+    GL_TEXTURE7,
+    GL_TEXTURE8,
+    GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MIN_FILTER,
+    GL_TEXTURE_WRAP_S,
+    GL_TEXTURE_WRAP_T,
+    GL_TRIANGLES,
+    GL_UNPACK_ALIGNMENT,
+    GL_UNSIGNED_BYTE,
+    GL_UNSIGNED_INT,
+    GL_VENDOR,
+    GL_VERSION,
+    GL_VERTEX_SHADER,
+    glActiveTexture,
+    glBindBuffer,
+    glBindFramebuffer,
+    glBindRenderbuffer,
+    glBindTexture,
+    glBindVertexArray,
+    glBlendFunc,
+    glBufferData,
+    glCheckFramebufferStatus,
+    glClear,
+    glClearColor,
+    glDrawElements,
+    glEnable,
+    glEnableVertexAttribArray,
+    glFinish,
+    glFramebufferRenderbuffer,
+    glFramebufferTexture2D,
+    glGenBuffers,
+    glGenFramebuffers,
+    glGenRenderbuffers,
+    glGenTextures,
+    glGenVertexArrays,
+    glGetString,
+    glGetUniformLocation,
+    glPixelStorei,
+    glReadPixels,
+    glRenderbufferStorage,
+    glTexImage2D,
+    glTexParameteri,
+    glTexSubImage2D,
+    glUniform1i,
+    glUniformMatrix4fv,
+    glUseProgram,
+    glVertexAttribPointer,
+    glViewport,
+)
+from OpenGL.GL.shaders import compileProgram, compileShader
+
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from svm.io import ProjectPaths, load_json, load_obj
 
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 720
-WINDOW_TITLE = "Open-3D-Surround-View: GPU Renderer Preview"
+WINDOW_TITLE = "Open-3D-Surround-View: GPU Renderer"
 
-def load_text(filename):
-    with open(filename, 'r') as f:
-        return f.read()
 
-def compile_custom_shader(vert_path, frag_path):
-    vertex_src = load_text(vert_path)
-    fragment_src = load_text(frag_path)
-
-    shader_program = compileProgram(
-        compileShader(vertex_src, GL_VERTEX_SHADER),
-        compileShader(fragment_src, GL_FRAGMENT_SHADER)
+def _compile_shader_program(vert_path: str, frag_path: str) -> int:
+    with open(vert_path, "r", encoding="utf-8") as f:
+        vert_src = f.read()
+    with open(frag_path, "r", encoding="utf-8") as f:
+        frag_src = f.read()
+    return compileProgram(
+        compileShader(vert_src, GL_VERTEX_SHADER),
+        compileShader(frag_src, GL_FRAGMENT_SHADER),
+        validate=False,
     )
-    return shader_program
 
-def create_texture_from_data(img_data, is_float=False):
+
+def _create_texture(
+    img_data: np.ndarray, is_float: bool = False, filter_mode: int = GL_LINEAR
+) -> int:
     tex_id = glGenTextures(1)
     glBindTexture(GL_TEXTURE_2D, tex_id)
-    
-    # Texture wrapping & filtering
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-    
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter_mode)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter_mode)
+
     height, width = img_data.shape[:2]
-    ch = img_data.shape[2] if len(img_data.shape) == 3 else 1
-    
-    if ch == 4:
-        input_format = GL_RGBA
-        internal_format = GL_RGBA32F if is_float else GL_RGBA
-    elif ch == 3:
-        input_format = GL_RGB
-        internal_format = GL_RGB32F if is_float else GL_RGB
-    elif ch == 2:
-        input_format = GL_RG
-        internal_format = GL_RG32F if is_float else GL_RG
-    else:
-        input_format = GL_RED
-        internal_format = GL_R32F if is_float else GL_RED
-    
-    data_type = GL_FLOAT if is_float else GL_UNSIGNED_BYTE
-    
-    # Ensure memory is contiguous C-style array before passing to C++ level OpenGL
-    img_data = np.ascontiguousarray(img_data)
-    
-    glTexImage2D(GL_TEXTURE_2D, 0, internal_format, width, height, 0, input_format, data_type, img_data)
-    
+    ch = img_data.shape[2] if img_data.ndim == 3 else 1
+    fmt_map = {
+        1: (GL_RED, GL_R32F if is_float else GL_RED),
+        2: (GL_RG, GL_RG32F if is_float else GL_RG),
+        3: (GL_RGB, GL_RGB32F if is_float else GL_RGB),
+        4: (GL_RGBA, GL_RGBA32F if is_float else GL_RGBA),
+    }
+    input_fmt, internal_fmt = fmt_map[ch]
+    dtype = GL_FLOAT if is_float else GL_UNSIGNED_BYTE
+    contiguous = np.ascontiguousarray(img_data)
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, width, height, 0, input_fmt, dtype, contiguous)
     glBindTexture(GL_TEXTURE_2D, 0)
     return tex_id
 
-def load_binary_texture(filepath, shape, is_float=True):
-    dtype = np.float32 if is_float else np.uint8
-    data = np.fromfile(filepath, dtype=dtype)
-    data = data.reshape(shape)
-    
-    # We must flip the data vertically because OpenCV/NumPy origin (top-left) 
-    # conflicts with OpenGL origin (bottom-left)
+
+def _load_binary_texture(
+    filepath: str, shape: tuple[int, int, int], filter_mode: int = GL_NEAREST
+) -> int:
+    data = np.fromfile(filepath, dtype=np.float32).reshape(shape)
+    # Flip vertically from NumPy top-left origin to OpenGL bottom-left origin
     data = np.flipud(data)
-    
-    return create_texture_from_data(data, is_float=is_float)
+    return _create_texture(data, is_float=True, filter_mode=filter_mode)
 
-def load_camera_texture(filepath):
-    img = cv2.imread(filepath)
-    if img is None:
-        print(f"Warning: Could not load {filepath}")
-        return create_texture_from_data(np.full((512, 512, 3), (255, 0, 255), dtype=np.uint8))
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    
-    # Flip to align OpenCV image coordinates with OpenGL Texture coords
-    # Wait, we'll NOT flip the raw images because the map_y from the mathematical LUT natively targets Top-Left!
-    # Let's keep it as is.
-    return create_texture_from_data(img, is_float=False)
 
-def load_obj(filename):
-    vertices = []
-    uvs = []
-    normals = []
-    indices = []
+def _load_camera_rgb(images_dir: str, full_name: str, short_name: str) -> np.ndarray:
+    candidates = [
+        os.path.join(images_dir, f"{full_name}.png"),
+        os.path.join(images_dir, f"{full_name}.jpg"),
+        os.path.join(images_dir, f"{short_name.lower()}.jpg"),
+        os.path.join(images_dir, f"{short_name.lower()}.png"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            img = cv2.imread(path)
+            if img is not None:
+                return np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    raise FileNotFoundError(f"Could not find camera image for {full_name} in {images_dir}")
 
-    with open(filename, 'r') as f:
-        for line in f:
-            if line.startswith('v '):
-                parts = line.strip().split()
-                vertices.append([float(parts[1]), float(parts[2]), float(parts[3])])
-            elif line.startswith('vt '):
-                parts = line.strip().split()
-                uvs.append([float(parts[1]), float(parts[2])])
-            elif line.startswith('vn '):
-                parts = line.strip().split()
-                normals.append([float(parts[1]), float(parts[2]), float(parts[3])])
-            elif line.startswith('f '):
-                parts = line.strip().split()
-                for i in range(1, 4):
-                    idx_data = parts[i].split('/')
-                    # OBJ is 1-based, we need 0-based
-                    v_idx = int(idx_data[0]) - 1
-                    indices.append(v_idx)
 
-    # Interleave V, UV, and Normal into a single array
-    # Note: this assumes v, vt, and vn share the same index, which is common but not guaranteed for all .obj
-    # Looking at svm_pure_bowl.obj, f 3113/3113/3113 shows they match exactly 1:1.
-    vertex_data = []
-    for i in range(len(vertices)):
-        vertex_data.extend(vertices[i])
-        
-        # Add UV if it exists
-        if i < len(uvs):
-            vertex_data.extend(uvs[i])
-        else:
-            vertex_data.extend([0.0, 0.0]) # fallback
-            
-        # Add Normal if it exists
-        if i < len(normals):
-            vertex_data.extend(normals[i])
-        else:
-            vertex_data.extend([0.0, 0.0, 1.0]) # fallback
-            
-    return np.array(vertex_data, dtype=np.float32), np.array(indices, dtype=np.uint32)
+def render_gpu_bowl(
+    data_dir: str | None = None,
+    images_dir: str | None = None,
+    num_frames: int = 120,
+    unlit: bool = False,
+    top_down: bool = False,
+    upload_per_frame: bool = True,
+    width: int = WINDOW_WIDTH,
+    height: int = WINDOW_HEIGHT,
+) -> dict:
+    paths = ProjectPaths.default(data_dir)
+    if not os.path.exists(paths.gpu_meta_json):
+        raise FileNotFoundError(
+            f"Missing {paths.gpu_meta_json}. Run export_gpu_assets.py first."
+        )
+    meta = load_json(paths.gpu_meta_json)
+    lut_w = int(meta["lut_width"])
+    lut_h = int(meta["lut_height"])
+    resolved_images_dir = os.path.abspath(images_dir or meta["images_dir"])
 
-def main():
     if not glfw.init():
-        print("Failed to initialize GLFW!")
-        return
+        raise RuntimeError("Failed to initialize GLFW")
 
     glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
     glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
     glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-    glfw.window_hint(glfw.VISIBLE, glfw.FALSE) # Hide window for headless
+    glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, glfw.TRUE)
+    glfw.window_hint(glfw.COCOA_RETINA_FRAMEBUFFER, glfw.FALSE)
+    glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
 
-    window = glfw.create_window(WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, None, None)
+    window = glfw.create_window(width, height, WINDOW_TITLE, None, None)
     if not window:
-        print("Failed to create GLFW window!")
         glfw.terminate()
-        return
+        raise RuntimeError("Failed to create headless OpenGL 3.3 Core window")
 
-    glfw.make_context_current(window)
-    glfw.swap_interval(0) # Disable VSYNC for raw FPS benchmarking
+    try:
+        glfw.make_context_current(window)
+        glfw.swap_interval(0)
 
-    print("--- OpenGL Hardware Info ---")
-    print("Vendor:  ", glGetString(GL_VENDOR).decode())
-    print("Renderer:", glGetString(GL_RENDERER).decode())
-    print("Version: ", glGetString(GL_VERSION).decode())
-    print("----------------------------")
+        # Render into an explicit offscreen FBO so output resolution is strictly
+        # deterministic across headless Linux (Xvfb), Windows, and macOS Retina.
+        fb_w, fb_h = int(width), int(height)
+        fbo = glGenFramebuffers(1)
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+        fbo_color = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, fbo_color)
+        glTexImage2D(
+            GL_TEXTURE_2D, 0, GL_RGBA8, fb_w, fb_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, None
+        )
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbo_color, 0
+        )
+        fbo_depth = glGenRenderbuffers(1)
+        glBindRenderbuffer(GL_RENDERBUFFER, fbo_depth)
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fb_w, fb_h)
+        glFramebufferRenderbuffer(
+            GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fbo_depth
+        )
+        if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError("Offscreen framebuffer is incomplete")
+        glViewport(0, 0, fb_w, fb_h)
 
-    glEnable(GL_DEPTH_TEST)
-    glEnable(GL_BLEND)
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        vendor = glGetString(GL_VENDOR)
+        renderer = glGetString(GL_RENDERER)
+        version = glGetString(GL_VERSION)
+        print("--- OpenGL Hardware Info ---")
+        print("Vendor:  ", vendor.decode() if vendor else "unknown")
+        print("Renderer:", renderer.decode() if renderer else "unknown")
+        print("Version: ", version.decode() if version else "unknown")
+        print("----------------------------")
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    proj_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
-    
-    shader_program = compile_custom_shader(
-        os.path.join(script_dir, "shaders", "svm_bowl.vert"),
-        os.path.join(script_dir, "shaders", "svm_bowl.frag")
-    )
+        glEnable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-    print("Loading 3D Bowl Geometry...")
-    obj_path = os.path.join(proj_root, "data", "bowl_3d", "svm_pure_bowl.obj")
-    vertices, indices = load_obj(obj_path)
-    index_count = len(indices)
+        shader_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
+        program = _compile_shader_program(
+            os.path.join(shader_dir, "svm_bowl.vert"),
+            os.path.join(shader_dir, "svm_bowl.frag"),
+        )
 
-    vao = glGenVertexArrays(1)
-    glBindVertexArray(vao)
-
-    vbo = glGenBuffers(1)
-    glBindBuffer(GL_ARRAY_BUFFER, vbo)
-    glBufferData(GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL_STATIC_DRAW)
-
-    ebo = glGenBuffers(1)
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
-
-    # Position attribute (X, Y, Z) (stride is 8 floats = 32 bytes)
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * 4, ctypes.c_void_p(0))
-    glEnableVertexAttribArray(0)
-    
-    # Texture Coord attribute (U, V)
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8 * 4, ctypes.c_void_p(3 * 4))
-    glEnableVertexAttribArray(1)
-
-    # Normal attribute (NX, NY, NZ)
-    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 8 * 4, ctypes.c_void_p(5 * 4))
-    glEnableVertexAttribArray(2)
-    
-    glBindVertexArray(0)
-
-    print("Loading GPU textures...")
-    gpu_assets_dir = os.path.join(proj_root, "data", "gpu_assets")
-    sample_dir = os.path.join(proj_root, "data", "sample")
-
-    lut_shape = (1000, 1000, 2)
-    tex_lut_front = load_binary_texture(os.path.join(gpu_assets_dir, "lut_Front.bin"), lut_shape, True)
-    tex_lut_back  = load_binary_texture(os.path.join(gpu_assets_dir, "lut_Back.bin"), lut_shape, True)
-    tex_lut_left  = load_binary_texture(os.path.join(gpu_assets_dir, "lut_Left.bin"), lut_shape, True)
-    tex_lut_right = load_binary_texture(os.path.join(gpu_assets_dir, "lut_Right.bin"), lut_shape, True)
-
-    tex_blend_mask = load_binary_texture(os.path.join(gpu_assets_dir, "blend_mask.bin"), (1000, 1000, 4), True)
-
-    tex_cam_front = load_camera_texture(os.path.join(sample_dir, "front.jpg"))
-    tex_cam_back  = load_camera_texture(os.path.join(sample_dir, "back.jpg"))
-    tex_cam_left  = load_camera_texture(os.path.join(sample_dir, "left.jpg"))
-    tex_cam_right = load_camera_texture(os.path.join(sample_dir, "right.jpg"))
-
-    glUseProgram(shader_program)
-    
-    # 9 Distinct Texture Units!
-    glUniform1i(glGetUniformLocation(shader_program, "textureFront"), 0)
-    glUniform1i(glGetUniformLocation(shader_program, "textureBack"), 1)
-    glUniform1i(glGetUniformLocation(shader_program, "textureLeft"), 2)
-    glUniform1i(glGetUniformLocation(shader_program, "textureRight"), 3)
-    glUniform1i(glGetUniformLocation(shader_program, "lutFront"), 4)
-    glUniform1i(glGetUniformLocation(shader_program, "lutBack"), 5)
-    glUniform1i(glGetUniformLocation(shader_program, "lutLeft"), 6)
-    glUniform1i(glGetUniformLocation(shader_program, "lutRight"), 7)
-    glUniform1i(glGetUniformLocation(shader_program, "blendMask"), 8)
-
-    model_loc = glGetUniformLocation(shader_program, "model")
-    view_loc = glGetUniformLocation(shader_program, "view")
-    proj_loc = glGetUniformLocation(shader_program, "projection")
-
-    # -------------------------------------------------------------
-    # Render the sequence or single frame
-    # -------------------------------------------------------------
-    import time
-    
-    print("Starting 1000-frame rendering benchmark loop...")
-    
-    glUseProgram(shader_program)
-
-    # Bind 9 textures to their slots permanently for the loop
-    textures = [
-        (GL_TEXTURE0, tex_cam_front),    (GL_TEXTURE1, tex_cam_back),
-        (GL_TEXTURE2, tex_cam_left),     (GL_TEXTURE3, tex_cam_right),
-        (GL_TEXTURE4, tex_lut_front),    (GL_TEXTURE5, tex_lut_back),
-        (GL_TEXTURE6, tex_lut_left),     (GL_TEXTURE7, tex_lut_right),
-        (GL_TEXTURE8, tex_blend_mask)
-    ]
-    for tex_unit, tex_id in textures:
-        glActiveTexture(tex_unit)
-        glBindTexture(GL_TEXTURE_2D, tex_id)
-
-    num_frames = 1000
-    start_time = time.time()
-
-    for i in range(num_frames):
-        glClearColor(0.1, 0.1, 0.1, 1.0)
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-
-        # 3D Transform to view the bowl properly
-        model = glm.mat4(1.0)
-        # The bowl is typically exported with Z as Up (Automotive ISO 8855), so we tilt it to be visible in OpenGL's Y-Up world
-        model = glm.rotate(model, glm.radians(-65.0), glm.vec3(1.0, 0.0, 0.0))
-        # Spin it slightly over time to simulate a dynamic moving camera
-        spin_angle = 30.0 + (i * 0.1)
-        model = glm.rotate(model, glm.radians(spin_angle), glm.vec3(0.0, 0.0, 1.0))
-        
-        # pull camera back to fit the 10m x 10m bowl 
-        view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, -1.0, -15.0)) 
-        projection = glm.perspective(glm.radians(50.0), WINDOW_WIDTH / WINDOW_HEIGHT, 0.1, 100.0)
-
-        glUniformMatrix4fv(model_loc, 1, GL_FALSE, glm.value_ptr(model))
-        glUniformMatrix4fv(view_loc, 1, GL_FALSE, glm.value_ptr(view))
-        glUniformMatrix4fv(proj_loc, 1, GL_FALSE, glm.value_ptr(projection))
-        
+        vertices, indices = load_obj(paths.bowl_obj_path)
+        vao = glGenVertexArrays(1)
         glBindVertexArray(vao)
-        glDrawElements(GL_TRIANGLES, index_count, GL_UNSIGNED_INT, None)
+        vbo = glGenBuffers(1)
+        glBindBuffer(GL_ARRAY_BUFFER, vbo)
+        glBufferData(GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL_STATIC_DRAW)
+        ebo = glGenBuffers(1)
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
 
-        glfw.swap_buffers(window)
-        glfw.poll_events()
+        stride = 8 * 4
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(0))
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(3 * 4))
+        glEnableVertexAttribArray(1)
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(5 * 4))
+        glEnableVertexAttribArray(2)
+        glBindVertexArray(0)
 
-    end_time = time.time()
-    elapsed = end_time - start_time
-    fps = num_frames / elapsed
-    
-    print("\n" + "="*30)
-    print(f"BENCHMARK COMPLETE")
-    print(f"Frames rendered: {num_frames}")
-    print(f"Time elapsed:    {elapsed:.2f} seconds")
-    print(f"Average FPS:     {fps:.2f} FPS")
-    print("="*30 + "\n")
+        lut_shape = (lut_h, lut_w, 2)
+        tex_lut_front = _load_binary_texture(
+            os.path.join(paths.gpu_assets_dir, "lut_Front.bin"), lut_shape, GL_NEAREST
+        )
+        tex_lut_back = _load_binary_texture(
+            os.path.join(paths.gpu_assets_dir, "lut_Back.bin"), lut_shape, GL_NEAREST
+        )
+        tex_lut_left = _load_binary_texture(
+            os.path.join(paths.gpu_assets_dir, "lut_Left.bin"), lut_shape, GL_NEAREST
+        )
+        tex_lut_right = _load_binary_texture(
+            os.path.join(paths.gpu_assets_dir, "lut_Right.bin"), lut_shape, GL_NEAREST
+        )
+        tex_blend_mask = _load_binary_texture(
+            os.path.join(paths.gpu_assets_dir, "blend_mask.bin"),
+            (lut_h, lut_w, 4),
+            GL_NEAREST,
+        )
 
-    # Read the final pixel frame straight from the OpenGL Framebuffer
-    glPixelStorei(GL_PACK_ALIGNMENT, 1)
-    data = glReadPixels(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, GL_RGB, GL_UNSIGNED_BYTE)
-    image = np.frombuffer(data, dtype=np.uint8).reshape(WINDOW_HEIGHT, WINDOW_WIDTH, 3)
-    
-    # Flip vertically (OpenGL bottom-left to OpenCV top-left) and swap RGB to BGR
-    image = np.flipud(image)
-    image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        cam_imgs = [
+            _load_camera_rgb(resolved_images_dir, "Cam_Front", "Front"),
+            _load_camera_rgb(resolved_images_dir, "Cam_Back", "Back"),
+            _load_camera_rgb(resolved_images_dir, "Cam_Left", "Left"),
+            _load_camera_rgb(resolved_images_dir, "Cam_Right", "Right"),
+        ]
+        cam_tex_ids = [_create_texture(img, is_float=False, filter_mode=GL_LINEAR) for img in cam_imgs]
 
-    out_dir = os.path.join(proj_root, "data", "gpu_assets", "debug")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "gpu_preview.png")
-    
-    cv2.imwrite(out_path, image_bgr)
-    print(f"Successfully rendered and saved to: {out_path}")
+        glUseProgram(program)
+        for name, unit in (
+            ("textureFront", 0),
+            ("textureBack", 1),
+            ("textureLeft", 2),
+            ("textureRight", 3),
+            ("lutFront", 4),
+            ("lutBack", 5),
+            ("lutLeft", 6),
+            ("lutRight", 7),
+            ("blendMask", 8),
+        ):
+            glUniform1i(glGetUniformLocation(program, name), unit)
 
-    glfw.terminate()
+        glUniform1i(glGetUniformLocation(program, "uEnableLighting"), 0 if unlit else 1)
+        model_loc = glGetUniformLocation(program, "model")
+        view_loc = glGetUniformLocation(program, "view")
+        proj_loc = glGetUniformLocation(program, "projection")
+
+        bindings = [
+            (GL_TEXTURE0, cam_tex_ids[0]),
+            (GL_TEXTURE1, cam_tex_ids[1]),
+            (GL_TEXTURE2, cam_tex_ids[2]),
+            (GL_TEXTURE3, cam_tex_ids[3]),
+            (GL_TEXTURE4, tex_lut_front),
+            (GL_TEXTURE5, tex_lut_back),
+            (GL_TEXTURE6, tex_lut_left),
+            (GL_TEXTURE7, tex_lut_right),
+            (GL_TEXTURE8, tex_blend_mask),
+        ]
+        for unit, tex_id in bindings:
+            glActiveTexture(unit)
+            glBindTexture(GL_TEXTURE_2D, tex_id)
+
+        def _draw_one(frame_idx: int, do_upload: bool) -> None:
+            if do_upload:
+                for unit_idx, (tex_id, img) in enumerate(zip(cam_tex_ids, cam_imgs)):
+                    glActiveTexture(GL_TEXTURE0 + unit_idx)
+                    glBindTexture(GL_TEXTURE_2D, tex_id)
+                    glTexSubImage2D(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        img.shape[1],
+                        img.shape[0],
+                        GL_RGB,
+                        GL_UNSIGNED_BYTE,
+                        img,
+                    )
+
+            glClearColor(0.08, 0.08, 0.1, 1.0)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+            if top_down:
+                # Align vehicle +X (forward) to screen up and +Y (left) to screen left
+                model = glm.rotate(glm.mat4(1.0), glm.radians(90.0), glm.vec3(0.0, 0.0, 1.0))
+                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, 0.0, -12.0))
+                aspect = fb_w / float(fb_h)
+                half_h = 5.0
+                projection = glm.ortho(-half_h * aspect, half_h * aspect, -half_h, half_h, 0.1, 100.0)
+            else:
+                model = glm.mat4(1.0)
+                model = glm.rotate(model, glm.radians(-62.0), glm.vec3(1.0, 0.0, 0.0))
+                spin_angle = 30.0 + (frame_idx * 0.25)
+                model = glm.rotate(model, glm.radians(spin_angle), glm.vec3(0.0, 0.0, 1.0))
+                view = glm.translate(glm.mat4(1.0), glm.vec3(0.0, -0.5, -13.5))
+                projection = glm.perspective(glm.radians(48.0), fb_w / float(fb_h), 0.1, 100.0)
+
+            glUniformMatrix4fv(model_loc, 1, GL_FALSE, glm.value_ptr(model))
+            glUniformMatrix4fv(view_loc, 1, GL_FALSE, glm.value_ptr(view))
+            glUniformMatrix4fv(proj_loc, 1, GL_FALSE, glm.value_ptr(projection))
+            glBindVertexArray(vao)
+            glDrawElements(GL_TRIANGLES, len(indices), GL_UNSIGNED_INT, None)
+
+        # Warm-up frame
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        _draw_one(0, do_upload=upload_per_frame)
+        glFinish()
+
+        start = time.perf_counter()
+        for i in range(num_frames):
+            _draw_one(i, do_upload=upload_per_frame)
+        glFinish()
+        elapsed = time.perf_counter() - start
+        fps = num_frames / max(elapsed, 1e-9)
+
+        mode_label = "upload+draw" if upload_per_frame else "static draw-only"
+        print(f"GPU benchmark ({mode_label}): {num_frames} frames in {elapsed:.3f}s ({fps:.2f} FPS)")
+
+        glPixelStorei(GL_PACK_ALIGNMENT, 1)
+        data = glReadPixels(0, 0, fb_w, fb_h, GL_RGB, GL_UNSIGNED_BYTE)
+        image = np.frombuffer(data, dtype=np.uint8).reshape(fb_h, fb_w, 3)
+        image_bgr = cv2.cvtColor(np.flipud(image), cv2.COLOR_RGB2BGR)
+
+        os.makedirs(paths.gpu_debug_dir, exist_ok=True)
+        out_name = "gpu_topdown.png" if top_down else "gpu_preview.png"
+        out_path = os.path.join(paths.gpu_debug_dir, out_name)
+        cv2.imwrite(out_path, image_bgr)
+        print(f"Saved GPU render -> {out_path}")
+
+        return {
+            "output_path": out_path,
+            "fps": fps,
+            "elapsed_s": elapsed,
+            "frames": num_frames,
+            "upload_per_frame": upload_per_frame,
+            "renderer": renderer.decode() if renderer else "unknown",
+        }
+    finally:
+        glfw.terminate()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Render 3D bowl via OpenGL 3.3 Core shaders.")
+    parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument("--images-dir", default=None, help="Override camera source images directory")
+    parser.add_argument("--frames", type=int, default=120, help="Frames to render for benchmark")
+    parser.add_argument("--unlit", action="store_true", help="Disable lighting for exact color match")
+    parser.add_argument("--top-down", action="store_true", help="Render orthographic top-down view")
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Skip per-frame glTexSubImage2D upload (measures draw-only speed)",
+    )
+    args = parser.parse_args(argv)
+    render_gpu_bowl(
+        data_dir=args.data_dir,
+        images_dir=args.images_dir,
+        num_frames=args.frames,
+        unlit=args.unlit,
+        top_down=args.top_down,
+        upload_per_frame=not args.static_only,
+    )
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

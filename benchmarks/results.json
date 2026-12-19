@@ -1,0 +1,49 @@
+{
+  "timestamp_utc": "2026-12-19T12:01:09Z",
+  "platform": {
+    "system": "Darwin",
+    "release": "27.3.0",
+    "machine": "arm64",
+    "processor": "arm",
+    "python": "3.12.16",
+    "opencv": "4.11.0",
+    "numpy": "1.26.4"
+  },
+  "config": {
+    "bev_resolution": [
+      1000,
+      1000
+    ],
+    "pixels_per_meter": 100,
+    "bowl_max_radius": 4.8,
+    "bowl_rings": 40,
+    "bowl_slices": 80,
+    "gpu_preview_resolution": [
+      1280,
+      720
+    ]
+  },
+  "cpu": {
+    "frames": 30,
+    "bev_2d_fps": 60.39,
+    "bowl_3d_tex_fps": 46.4
+  },
+  "gpu": {
+    "available": true,
+    "renderer": "Apple M1 Pro",
+    "static_draw_fps": 3417.683664068998,
+    "upload_and_draw_fps": 75.71763757229175,
+    "topdown_unlit_path": "/Users/nickpai/Documents/Code/Open-3D-Surround-View/demo/workspace/gpu_assets/debug/gpu_topdown.png",
+    "preview_path": "/Users/nickpai/Documents/Code/Open-3D-Surround-View/demo/workspace/gpu_assets/debug/gpu_preview.png"
+  },
+  "cpu_gpu_parity": {
+    "pixels": 596071,
+    "mae_255": 0.1325283944606781,
+    "rmse_255": 0.366216242313385,
+    "p99_abs_diff": 1.0,
+    "max_abs_diff": 3.0,
+    "psnr_db": 56.856051566839774,
+    "ssim": 0.9990965723991394,
+    "diff_heatmap_10x_path": "/Users/nickpai/Documents/Code/Open-3D-Surround-View/demo/workspace/gpu_assets/debug/cpu_gpu_parity_diff_10x.png"
+  }
+}

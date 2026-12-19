@@ -1,7 +1,8 @@
-"""
-Module: capture_intrinsic.py
+"""Synthetic Blender capture for fisheye intrinsic calibration.
 
-This module provides functionality related to capture intrinsic.
+Renders 15 diverse viewpoints (heights, tilts, off-center distortions, and rolls)
+of a planar checkerboard centered at the origin and saves them to
+``data/calibration/intrinsic/images/``.
 """
 
 import math

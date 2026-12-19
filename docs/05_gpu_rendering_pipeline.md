@@ -1,43 +1,61 @@
-# Real-Time GPU Rendering Pipeline
+# 5. Real-Time GPU Rendering Pipeline (OpenGL 3.3 Core)
 
-In traditional automotive surround-view systems, using CPU bound operations (like OpenCV's `cv2.remap`) to de-warp and stitch four high-resolution fisheye camera feeds at 30-60 FPS requires overwhelming processing power.
+Moving per-pixel remapping and multi-camera blending from CPU (`cv2.remap`) into GLSL fragment shaders decouples geometric rendering from CPU memory bandwidth. This document explains the data layout, coordinate conventions, shader correctness fixes, and reproducible benchmark methodology implemented in [`pipeline/gpu_render/`](../pipeline/gpu_render/).
 
-To achieve production-grade performance, we migrate the heavy lifting (both geometry tracking and pixel interpolation) directly to hardware-accelerated **OpenGL Shaders**.
+---
 
-This document outlines how the mathematical data transfers from Python offline-calibration into real-time GPU memory.
+## 5.1 Two-Phase Architecture
 
-## Architectural Split: Offline Setup vs. Real-Time Rendering
-Our pipeline operates in two distinct phases to maximize frame rate:
+### Phase 1: Offline Asset Export (`export_gpu_assets.py`)
+Converts the 3D bowl NPZ LUTs into GPU-ready float32 binary buffers plus structured metadata:
 
-### 1. Offline Setup (CPU / Python)
-You run this phase *once* per vehicle layout, usually at the factory or the end of a calibration routine.
-*   **Generate Topology:** `build_bowl.py` calculates the polar mathematics and outputs a curved 3D topology (`svm_pure_bowl.obj`).
-*   **Generate Parameters:** The camera intrinsic vectors and physical mounting positions are evaluated.
-*   **Calculate Extrinsic Stitching:** `stitching_bowl.py` determines exactly which pixel on the 3D bowl maps to which original camera pixel, factoring in overlaps, creating massive arrays of integers (`map_x`, `map_y`).
+- `lut_{Front,Back,Left,Right}.bin`: `RG32F` normalized camera UV coordinates `(u, v)`
+- `blend_mask.bin`: `RGBA32F` packed blend weights (`R=Front, G=Back, B=Left, A=Right`)
+- `meta.json` (+ legacy `meta.txt`): records `lut_width`, `lut_height`, `camera_sizes`, `images_dir`, `texel_center_offset`, and `invalid_uv_sentinel`
 
-### 2. The Bridge (Asset Export)
-OpenGL Fragment Shaders do not natively compute OpenCV's mapping format. We use `export_gpu_assets.py` to translate the offline parameters into **raw binary buffers** (`.bin` files) that a graphics card can instantly swallow into VRAM via `glTexImage2D()`.
-*   **UV Normalization:** Translates `0 - 1920` width integers into `0.0 - 1.0` normalized floating-point maps.
-*   **Mask Compression:** Compacts the intricate feathering/blending boundaries of our 4 overlapping cameras into a single, high-efficiency 4-channel `RGBA32F` floating-point texture (`blend_mask.bin`).
+**Key correctness guarantees:**
+1. **Dynamic camera resolution:** Reads `(img_w, img_h)` from LUT metadata or source images (no hardcoded `1920×1536`).
+2. **Texel-center UV normalization:** Matches OpenGL `GL_LINEAR` texel centers:
+   $$u = \frac{\text{map\_x} + 0.5}{W_{\text{cam}}}, \qquad v = \frac{\text{map\_y} + 0.5}{H_{\text{cam}}}$$
+3. **Explicit invalid sentinel:** Out-of-bounds, behind-camera ($Z_c \le 0$), and zero-weight texels are written as `(-1.0, -1.0)` so shaders never sample arbitrary coordinates.
 
-### 3. Real-Time Execution (GPU / PyOpenGL)
-This step executes constantly in a loop (`render_bowl_opengl.py`), acting as our vehicle's infotainment ECU.
-1.  **Vertex Shader (`svm_bowl.vert`)**: Computes the Model-View-Projection (MVP) matrices to scale our `svm_pure_bowl.obj` vertices, handing off texture coordinates to the following stage. 
-2.  **Fragment Shader (`svm_bowl.frag`)**: This is the heart of the engine! For every single pixel on the dashboard screen:
-    *   It samples the mapped 3D UV coordinate against our loaded mathematical LUT floats.
-    *   It grabs the precise overlapping colors from the 4 raw camera textures.
-    *   It samples the Alpha `blend_mask` to multiply the colors conditionally, eliminating seams.
-    *   Outputs the beautifully smooth composite pixel frame instantly.
+### Phase 2: Real-Time Rendering (`render_bowl_opengl.py`)
+Uses an explicit headless offscreen **Framebuffer Object (FBO)** for deterministic output resolution across macOS Retina, Linux Xvfb, and Windows.
 
-## How to Test the GPU Pipeline
-*(Ensure you have run the CPU `stitching_bowl.py` first so the root `luts/` exist)*
+- **Texture filtering distinction (critical!):**
+  - Raw fisheye camera textures (`texture*`): `GL_LINEAR` (smooth sub-pixel color interpolation)
+  - Coordinate LUTs (`lut*`) & `blendMask`: **`GL_NEAREST`** (prevents `(-1, -1)` sentinel coordinates or zero weights from bleeding across seam boundaries)
+- **Origin conventions:**
+  - Raw camera images are uploaded **without** vertical flipping, so image row $0$ lies at OpenGL $v = 0$, matching `uv_v = (map_y + 0.5) / H`.
+  - LUTs and `blendMask` are flipped vertically via `np.flipud` on upload so OpenGL bottom-left `TexCoord.y = 0` maps to `-X` (rear) and `1` maps to `+X` (front), matching `world_xy_to_gl_uv`.
 
-1. Compile the arrays to GPU Floating-Point formats:
-   ```bash
-   python3 pipeline/gpu_render/export_gpu_assets.py
-   ```
-2. Trigger the High-Performance Hardware pipeline natively:
-   *(Running headless with Xvfb inside Docker to output `gpu_preview.png`)*
-   ```bash
-   xvfb-run -s "-screen 0 1280x720x24" python3 pipeline/gpu_render/render_bowl_opengl.py
-   ```
+---
+
+## 5.2 Shader Correctness (`svm_bowl.vert` / `svm_bowl.frag`)
+
+1. **Non-premultiplied alpha output:** Dividing weighted color sum by `totalW` outputs non-premultiplied RGB compatible with `glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)`, eliminating double-premultiplied dark rim halos.
+2. **Consistent lighting frame:** Overhead light direction `vec3(0, 0, 1)` is transformed into the same model space as vertex normals (`mat3(model)` vs. `transpose(inverse(mat3(model)))`), with energy-conserving weights `ambient(0.75) + diffuse(0.25) = 1.0`.
+3. **Unlit parity mode (`--unlit`):** Sets `uEnableLighting = 0` for exact photometric verification against CPU output (**56.86 dB PSNR / 0.99910 SSIM**).
+
+---
+
+## 5.3 Apples-to-Apples Throughput Benchmarks
+
+A common pitfall in GPU surround-view benchmarks is measuring a tight loop that redraws **static** textures without uploading new camera frames each tick. `benchmarks/run_benchmarks.py` explicitly separates both regimes with a warm-up frame and `glFinish()` synchronization.
+
+Measured on **Apple M1 Pro** (macOS `Darwin 27.3.0`, OpenGL `4.1 Metal - 91.7`, Python `3.12.16`, OpenCV `4.11.0`, NumPy `1.26.4`), source cameras `4 × 1920×1536`, LUT/BEV `1000×1000`, GPU preview `1280×720`:
+
+| Execution Path | Frames | Measured FPS | What Is Timed |
+|---|---:|---:|---|
+| CPU 2D BEV (`render_bev.py`) | 30 | **60.39 FPS** | 4× `cv2.remap` + float32 blend |
+| CPU 3D Bowl Texture (`render_bowl.py`) | 30 | **46.40 FPS** | 4× `cv2.remap` + blend + polar clip |
+| GPU OpenGL static draw-only (`--static-only`) | 60 | **3,417.68 FPS** | Shader draw only (textures resident in VRAM) |
+| GPU OpenGL **upload + draw** (realistic) | 60 | **75.72 FPS** | 4× `glTexSubImage2D` + shader draw + `glFinish()` |
+
+Notice the ~45× gap between static draw-only and realistic per-frame camera upload! In embedded automotive ECUs, **zero-copy DMA/EGLImage/Vulkan external memory imports** eliminate the CPU→GPU upload bottleneck and approach the draw-only bound.
+
+Reproduce locally:
+```bash
+python3 benchmarks/run_benchmarks.py
+```
+Full JSON metadata is written to [`benchmarks/results.json`](../benchmarks/results.json).

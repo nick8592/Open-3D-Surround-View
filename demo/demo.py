@@ -1,93 +1,96 @@
-"""
-Module: demo.py
+"""Zero-friction quick-start demo using an isolated workspace.
 
-Zero Friction Onboarding - Open-3D-Surround-View
-Instantly generates a 2D BEV and a 3D Bowl render using the `data/sample/` dataset.
-This script skips the calibration process by injecting the pre-calculated sample K/D and R/T matrices,
-and runs the core SVM engine to rapidly produce outputs.
+Runs the 2D BEV, 3D bowl, and GPU asset export stages on ``data/sample/``
+inside ``demo/workspace/`` (configurable via ``--workspace``) so user data in
+``data/calibration/`` is never overwritten.
 """
 
+from __future__ import annotations
+
+import argparse
 import os
 import shutil
-import numpy as np
-import cv2
-import yaml
 import subprocess
+import sys
 
-demo_dir = os.path.abspath(os.path.dirname(__file__))
-base_dir = os.path.abspath(os.path.join(demo_dir, ".."))
+import cv2
 
-# 1. Paths Setup
-sample_dir = os.path.join(base_dir, "data/sample")
-yaml_path = os.path.join(sample_dir, "calibration.yaml")
+DEMO_DIR = os.path.abspath(os.path.dirname(__file__))
+BASE_DIR = os.path.abspath(os.path.join(DEMO_DIR, ".."))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
-# Pipeline inputs
-intr_dir = os.path.join(base_dir, "data/calibration/intrinsic/params")
-extr_dir = os.path.join(base_dir, "data/calibration/extrinsic/params")
-extr_img_dir = os.path.join(base_dir, "data/calibration/extrinsic/images")
+import config
+from svm.io import ProjectPaths, load_sample_yaml, save_extrinsic, save_intrinsics
 
-os.makedirs(intr_dir, exist_ok=True)
-os.makedirs(extr_dir, exist_ok=True)
-os.makedirs(extr_img_dir, exist_ok=True)
 
-# 2. Parse sample YAML and distribute arrays
-if not os.path.exists(yaml_path):
-    print("Error: data/sample/calibration.yaml not found!")
-    exit(1)
-
-with open(yaml_path, "r") as f:
-    calib = yaml.safe_load(f)
-
-print("Found Sample Dataset. Injecting Intrinsic Parameters...")
-intr_npz_path = os.path.join(intr_dir, "intrinsic_params.npz")
-K = np.array(calib["intrinsic"]["K"], dtype=np.float64)
-D = np.array(calib["intrinsic"]["D"], dtype=np.float64)
-np.savez_compressed(intr_npz_path, K=K, D=D)
-
-# Update extrinsics
-cams = {"front": "Cam_Front", "left": "Cam_Left", "back": "Cam_Back", "right": "Cam_Right"}
-
-for simple_name, full_name in cams.items():
-    print(f"Injecting Extrinsic Parameters ({full_name})...")
-    extr_npz_path = os.path.join(extr_dir, f"extrinsic_{full_name}.npz")
-    rvec = np.array([calib["extrinsic"][simple_name]["rvec"]], dtype=np.float64).reshape(3, 1)
-    tvec = np.array([calib["extrinsic"][simple_name]["tvec"]], dtype=np.float64).reshape(3, 1)
-    # The SVM expects Eulerian R_matrix or pure rvec
-    # We save exactly what the pipeline requires
-    np.savez_compressed(extr_npz_path, rvec=rvec, tvec=tvec)
-    
-    # 3. Copy matching JPG to PNG in the extrinsic image folder
-    src_img = os.path.join(sample_dir, f"{simple_name}.jpg")
-    dst_img = os.path.join(extr_img_dir, f"{full_name}.png")
-    if os.path.exists(src_img):
-        img = cv2.imread(src_img)
-        cv2.imwrite(dst_img, img)
-    else:
-        print(f"Error: Required sample image {src_img} not found.")
-
-# 4. Run the Pipeline!
-def run_script(script_path, interpreter="python3", extra_args=None):
-    if extra_args is None:
-        extra_args = []
-    print(f"Executing {script_path}...")
-    cmd = [interpreter] + extra_args + [os.path.join(base_dir, script_path)]
+def _run_step(script_rel: str, extra_args: list[str]) -> None:
+    cmd = [sys.executable, os.path.join(BASE_DIR, script_rel), *extra_args]
+    print(f"Running: {' '.join(cmd)}")
     result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.stdout:
+        print(result.stdout.rstrip())
     if result.returncode != 0:
-        raise RuntimeError(f"Failed to run {script_path}:\n{result.stderr}")
+        raise RuntimeError(f"Failed to run {script_rel}:\n{result.stderr}")
 
-print("\nInjecting data into SVM engine...\n")
 
-# Run 2D BEV Pipeline
-run_script("pipeline/bev_2d/stitching_bev.py")
-run_script("pipeline/bev_2d/render_bev.py")
-shutil.copy(os.path.join(base_dir, "data/bev_2d/realtime_demo_bev.png"), os.path.join(demo_dir, "demo_bev.png"))
-print("2D BEV Engine Complete! Exported: demo/demo_bev.png\n")
+def run_demo(workspace_dir: str | None = None, output_dir: str | None = None, gain_comp: bool = False) -> dict:
+    workspace = os.path.abspath(workspace_dir or os.path.join(DEMO_DIR, "workspace"))
+    out_dir = os.path.abspath(output_dir or DEMO_DIR)
+    os.makedirs(out_dir, exist_ok=True)
 
-# Run 3D Bowl Pipeline
-run_script("pipeline/bowl_3d/build_bowl.py")
-run_script("pipeline/bowl_3d/stitching_bowl.py")
-run_script("pipeline/bowl_3d/render_bowl.py")
-shutil.copy(os.path.join(base_dir, "data/bowl_3d/realtime_demo_bowl.png"), os.path.join(demo_dir, "demo_bowl.png"))
-print("3D Bowl ECU Render Complete! Exported: demo/demo_bowl.png\n")
+    paths = ProjectPaths.default(workspace)
+    yaml_path = os.path.join(paths.sample_dir, "calibration.yaml")
+    K, D, sample_ext = load_sample_yaml(yaml_path)
 
-print("Quick Start Pipeline Complete. Please check the `demo/` folder.")
+    print(f"Preparing isolated demo workspace: {workspace}")
+    save_intrinsics(paths.intrinsic_params_npz, K, D, xml_path=paths.intrinsic_params_xml)
+    os.makedirs(paths.extrinsic_images_dir, exist_ok=True)
+
+    for simple_name, full_name in config.SAMPLE_CAMERA_MAP.items():
+        rvec, tvec = sample_ext[simple_name]
+        save_extrinsic(
+            paths.extrinsic_npz(full_name),
+            rvec,
+            tvec,
+            xml_path=paths.extrinsic_xml(full_name),
+        )
+        src_img = os.path.join(paths.sample_dir, f"{simple_name}.jpg")
+        dst_img = os.path.join(paths.extrinsic_images_dir, f"{full_name}.png")
+        img = cv2.imread(src_img)
+        if img is None:
+            raise FileNotFoundError(f"Missing sample image: {src_img}")
+        cv2.imwrite(dst_img, img)
+
+    data_args = ["--data-dir", workspace]
+    stitch_args = [*data_args] + (["--gain-comp"] if gain_comp else [])
+
+    _run_step("pipeline/bev_2d/stitching_bev.py", stitch_args)
+    _run_step("pipeline/bev_2d/render_bev.py", [*data_args, "--frames", "10"])
+    bev_out = os.path.join(out_dir, "demo_bev.png")
+    shutil.copy(os.path.join(paths.bev_dir, "realtime_demo_bev.png"), bev_out)
+
+    _run_step("pipeline/bowl_3d/build_bowl.py", data_args)
+    _run_step("pipeline/bowl_3d/stitching_bowl.py", stitch_args)
+    _run_step("pipeline/bowl_3d/render_bowl.py", [*data_args, "--frames", "10"])
+    bowl_out = os.path.join(out_dir, "demo_bowl.png")
+    shutil.copy(os.path.join(paths.bowl_dir, "realtime_demo_bowl.png"), bowl_out)
+
+    _run_step("pipeline/gpu_render/export_gpu_assets.py", data_args)
+
+    print(f"\nDemo complete!\n  BEV:       {bev_out}\n  Bowl tex:  {bowl_out}\n  Workspace: {workspace}")
+    return {"workspace": workspace, "demo_bev": bev_out, "demo_bowl": bowl_out}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run isolated Open-3D-Surround-View quick-start demo.")
+    parser.add_argument("--workspace", default=None, help="Isolated data directory (default: demo/workspace)")
+    parser.add_argument("--output-dir", default=None, help="Directory for demo PNG outputs (default: demo/)")
+    parser.add_argument("--gain-comp", action="store_true", help="Enable photometric gain compensation")
+    args = parser.parse_args(argv)
+    run_demo(workspace_dir=args.workspace, output_dir=args.output_dir, gain_comp=args.gain_comp)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

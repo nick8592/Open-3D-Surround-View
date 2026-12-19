@@ -1,29 +1,82 @@
-# SVM Evaluation Metrics (Proving Calibration Goodness)
+# 4. Evaluation Metrics & Validation Methodology
 
-Because fisheye distortion and 3D space are hard to perfectly "eyeball," we designed three mathematical pillars inside our `/pipeline/calibration` and `/pipeline/bev_2d` codebase to categorically evaluate the *goodness* of the calibration.
+Rigorous evaluation of a Surround-View Monitor requires separating **intrinsic lens accuracy**, **extrinsic pose accuracy**, **photometric/structural overlap consistency**, **seam smoothness**, and **CPU↔GPU rendering parity**. All reusable metrics live in [`svm/metrics.py`](../svm/metrics.py) and [`svm/calibration.py`](../svm/calibration.py).
 
-## 1. Intrinsic Goodness: RMS Reprojection Error & Plumb-Line Curvature
-During the initial extraction of lens physics in `calibrate_intrinsic.py`, OpenCV runs an internal feedback loop. 
-After approximating the focal length (`K`) and distortion (`D`) curves of the lens, OpenCV forces the computer to re-draw the 3D calibration chessboard on a flat 2D image pixel plane using those mathematical parameters.
-It then measures the exact sub-pixel distance between where OpenCV *thought* the checkerboard corner should be, against where it *actually* detected the corner in the raw photo.
+---
 
-If this **Root Mean Square (RMS) Error** averages under 1.0 pixels, the intrinsic formula correctly reverses the lens distortion.
-A secondary validation is built in `evaluate_intrinsic.py` using **Plumb-Line Variance (Straightness)**. It takes the undistorted image, finds the corners again, runs them through a linear regression fit, and calculates their exact perpendicular drift to confirm that all straight-lines in the real world look completely rigid and straight on the screen.
+## 4.1 Intrinsic Calibration Metrics
 
-## 2. Extrinsic Goodness: 3D-to-2D Reprojection Distance
-In `evaluate_extrinsic.py`, we take the final physical position (Z-Height, Pitch, Roll) of the cameras mounted to the car model and run the ultimate alignment check.
+1. **RMS Reprojection Error (`calibrate_intrinsic.py`):**
+   $$\text{RMS} = \sqrt{\frac{1}{MN}\sum_{m=1}^{M}\sum_{i=1}^{N}\left\|\pi_{\text{fish}}(\mathbf{K}, \mathbf{D}, \mathbf{r}_m, \mathbf{t}_m; \mathbf{X}_i) - \mathbf{u}_{m,i}\right\|_2^2}$$
+   Target: $< 0.5\text{ px}$ for clean synthetic or high-resolution physical captures.
+2. **Plumb-Line Straightness Error (`evaluate_intrinsic.py`):**
+   Undistorts detected checkerboard corners via `cv2.fisheye.undistortPoints(..., P=new_K)`, fits an $L_2$ line (`cv2.fitLine`) to each row and column, and reports perpendicular distance mean, max, and variance in pixels. Straight physical grid edges must remain straight after undistortion.
 
-We feed the ISO 8855 World Coordinate System physical matrix (e.g. `X=3.5, Y=2.0, Z=0.0` points where the calibration mat sat in front of the car) backwards into our fisheye math model.
-We predict exactly which 2D Pixel `X, Y` on the camera image should map to that physical mat.
-Then, we literally search the raw image of the mat itself for its high-contrast corners.
+---
 
-The **Mean Sub-pixel Reprojection Error** measures the difference between our ISO 8855 prediction and the actual photograph. If the camera was accidentally pitched downward even 1-degree off our calculations, the error would spike massively. When the error is ~0.03 pixels, we know we perfectly mapped the physical world.
+## 4.2 Extrinsic Pose & Reprojection Metrics
 
-## 3. Stitching Goodness: Photometric Overlap Alignment (MAE)
-The hardest thing to physically evaluate in a Surround View setup is the final stitching output across the 4 corners of the car.
+1. **3D→2D Fisheye Reprojection Error (`evaluate_extrinsic.py`):**
+   Reports `mean_px`, `rmse_px`, and `max_px` using the exact same corner detector (`findChessboardCornersSB` + CLAHE fallback), 180°-reversal handling, and parametric pad geometry as calibration.
+2. **SE(3) Ground-Truth Pose Errors (`svm/metrics.py`, when GT is known):**
+   - **Translation error** (distance between optical centers $\mathbf{C} = -\mathbf{R}^T\mathbf{t}$):
+     $$e_t = \|\mathbf{C}_{\text{est}} - \mathbf{C}_{\text{gt}}\|_2$$
+   - **Geodesic rotation error on $SO(3)$:**
+     $$e_R = \arccos\!\left(\operatorname{clip}\!\left(\frac{\operatorname{tr}(\mathbf{R}_{\text{gt}}^T \mathbf{R}_{\text{est}}) - 1}{2}, -1, 1\right)\right)$$
 
-Because the Front Camera and Left Camera physically share the "Front-Left Ground Corner", they are mathematically arguing over who gets to paint that corner of the Bird's Eye View screen.
-In `evaluate_bev.py`, instead of blending them, we force them to draw the exact same overlapping physical corner pixel by pixel and mathematically subtract them.
+---
 
-The **Photometric Mean Absolute Error (MAE)** measures how big the color discrepancy is between the two projections. 
-If the translation (`tvec`) of the cameras were overlapping incorrectly, the difference map would show harsh edges separating the two textures. Because the metrics read perfectly uniform `(~47.7/255.0)` across all four independent corners with identical MAEs, it mathematically proves perfect alignment symmetry across the entire stitched surface.
+## 4.3 BEV Overlap Alignment Metrics (`evaluate_bev.py`)
+
+For each adjacent corner pair $\Omega_{ij} = \text{valid}_i \cap \text{valid}_j$ (slightly eroded to exclude remap borders), we compute:
+
+- **MAE / RMSE / P95** of grayscale absolute difference $|I_i - I_j|$ in `[0, 255]`
+- **PSNR (dB):** $20 \log_{10}(255 / \text{RMSE})$
+- **SSIM** (Wang et al., 2004): structural similarity over an $11\times11$ Gaussian window ($\sigma = 1.5$, $C_1 = (0.01 \cdot 255)^2$, $C_2 = (0.03 \cdot 255)^2$)
+- **Sobel Gradient Correlation:** Pearson correlation of 3×3 Sobel gradient magnitudes inside the overlap region
+
+### Interpreting Overlap MAE on the Bundled Sample (`data/sample/`)
+> **Correction to Earlier Documentation:** An earlier revision of this document quoted `~47.7/255.0` and claimed uniform MAE alone proves perfect alignment. That interpretation is incorrect for two reasons:
+> 1. **Per-camera object visibility:** In the original Blender capture script, `Calib_Pad_Front` was hidden from `Cam_Left`/`Cam_Right` (and `Calib_Pad_Back` likewise) so corner detectors would isolate a single pad. Where a side camera's wide FOV overlaps the front/back pad, one camera sees a black checkerboard and the other sees bare white floor—inflating photometric error regardless of calibration accuracy.
+> 2. **Raised 3D corner blocks:** The four dark corner squares in `data/sample/` extend above $Z = 0$, introducing genuine parallax wedges around their edges in the flat-ground projection.
+>
+> `capture_extrinsic.py` now renders a second **consistent-visibility** set (`images_eval/`) for stitching and evaluation. On the legacy `data/sample/` images, `evaluate_bev.py` measures:
+
+| Corner Pair | Overlap (px) | MAE (/255) | RMSE (/255) | P95 (/255) | PSNR (dB) | SSIM | GradCorr |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Cam_Front \| Cam_Left` | 107,640 | 9.49 | 28.69 | 31.0 | 18.98 | 0.921 | +0.219 |
+| `Cam_Front \| Cam_Right` | 107,640 | 9.56 | 28.89 | 31.0 | 18.92 | 0.921 | +0.207 |
+| `Cam_Back \| Cam_Left` | 107,155 | 11.29 | 34.91 | 133.0 | 17.27 | 0.919 | +0.258 |
+| `Cam_Back \| Cam_Right` | 107,170 | 10.91 | 33.97 | 130.0 | 17.51 | 0.919 | +0.251 |
+| **Mean** | — | **10.31** | — | — | — | **0.920** | — |
+
+The pure ground floor ($Z = 0$) in `evaluation_error_heatmap.png` is near zero error (deep blue), while the bright wedges occur exclusively on the elevated corner blocks and hidden checkerboard edges.
+
+---
+
+## 4.4 Seam Discontinuity Ratio
+
+To quantify blending smoothness *without* requiring a ground-truth reference mosaic, `svm.metrics.compute_seam_discontinuity` compares the mean Sobel gradient magnitude along pixels adjacent to a dominant-camera transition (`seam_band`) against valid non-seam pixels (`interior`):
+
+$$
+\text{Seam Ratio} = \frac{\mathbb{E}_{p \in \text{seam\_band}}\|\nabla I(p)\|_2}{\mathbb{E}_{p \in \text{interior}}\|\nabla I(p)\|_2}
+$$
+
+Values $> 1.0\times$ indicate a visible edge or exposure step at the seam; values $\le 1.0\times$ indicate smooth blending.
+
+---
+
+## 4.5 CPU ↔ GPU Photometric Parity
+
+Using `benchmarks/run_benchmarks.py`, the OpenGL 3.3 Core renderer in `--top-down --unlit` orthographic mode at matching `1000×1000` resolution is compared pixel-for-pixel against `bowl_texture.png` across all observed interior texels (`r <= 4.65 m`, `total_w > 1e-3`):
+
+| Metric | Value (`Apple M1 Pro`, `596,071 px`) |
+|---|---|
+| MAE | **0.133 / 255** |
+| RMSE | **0.366 / 255** |
+| P99 Absolute Diff | **1.0 / 255** |
+| Max Absolute Diff | **3.0 / 255** |
+| PSNR | **56.86 dB** |
+| SSIM | **0.99910** |
+
+This confirms exact coordinate, texel-center UV, LUT sampling, and alpha-blending consistency between the CPU reference implementation and the GLSL fragment shader.

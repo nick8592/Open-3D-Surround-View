@@ -167,4 +167,5 @@ cython_debug/
 *.log
 demo/*.jpg
 demo/*.png
+demo/workspace/
 data/gpu_assets/debug/

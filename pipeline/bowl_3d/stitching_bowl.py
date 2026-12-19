@@ -1,186 +1,239 @@
-"""
-Module: stitching_bowl.py
+"""Generate 3D bowl texture and pre-normalized projection LUTs.
 
-This module provides functionality related to stitching bowl.
+Projects every BEV-grid point (X, Y, bowl_z(X, Y)) onto the 4 fisheye cameras
+using the exact same surface geometry as ``build_bowl.py``.
 """
 
+from __future__ import annotations
+
+import argparse
 import os
 import sys
 
 import cv2
 import numpy as np
 
-base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
-
-if base_dir not in sys.path:
-    sys.path.append(base_dir)
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 import config
-
-PIXELS_PER_METER = config.PIXELS_PER_METER
-BEV_WIDTH = config.BEV_WIDTH
-BEV_HEIGHT = config.BEV_HEIGHT
-X_RANGE = config.X_RANGE
-Y_RANGE = config.Y_RANGE
-CAR_LENGTH = config.CAR_LENGTH
-CAR_WIDTH = config.CAR_WIDTH
-FLAT_MARGIN = config.BOWL_FLAT_MARGIN
-BOWL_STEEPNESS = config.BOWL_STEEPNESS
-
-intrinsic_params_path = os.path.join(
-    base_dir, "data/calibration/intrinsic/params/intrinsic_params.npz"
+from svm.geometry import bowl_z, make_bev_grid
+from svm.io import (
+    ProjectPaths,
+    load_extrinsic,
+    load_intrinsics,
+    save_json,
+    save_lut,
 )
-extrinsic_dir = os.path.join(base_dir, "data/calibration/extrinsic/params")
-images_dir = os.path.join(base_dir, "data/calibration/extrinsic/images")
-
-output_dir = os.path.join(base_dir, "data/bowl_3d")
-luts_dir = os.path.join(output_dir, "luts")
-os.makedirs(output_dir, exist_ok=True)
-os.makedirs(luts_dir, exist_ok=True)
-
-# Load intrinsics
-if not os.path.exists(intrinsic_params_path):
-    print(f"Error: Intrinsic parameters not found at {intrinsic_params_path}")
-    sys.exit(1)
-
-with np.load(intrinsic_params_path) as data:
-    K = data["K"]
-    D = data["D"]
-
-cameras = ["Cam_Front", "Cam_Left", "Cam_Back", "Cam_Right"]
-
-print("Initializing 3D spatial mapping grid for 3D BOWL...")
-u, v = np.meshgrid(np.arange(BEV_WIDTH), np.arange(BEV_HEIGHT))
-
-# In automotive standard (X forward, Y left):
-X = X_RANGE[1] - (v / PIXELS_PER_METER)
-Y = Y_RANGE[1] - (u / PIXELS_PER_METER)
-
-# 1. Rounded Rectangle Flat Area to prevent parallax ghosting on the flat mats.
-dx = np.maximum(np.abs(X) - config.BOWL_FLAT_RECT_X, 0.0)
-dy = np.maximum(np.abs(Y) - config.BOWL_FLAT_RECT_Y, 0.0)
-R_dist = np.sqrt(dx**2 + dy**2)
-
-# Bowl Depth Geometry (Z-up Curve)
-Z = np.where(R_dist <= FLAT_MARGIN, 0.0, ((R_dist - FLAT_MARGIN) ** 2) * BOWL_STEEPNESS)
-
-pts_3d = np.stack((X, Y, Z), axis=-1).reshape(-1, 1, 3).astype(np.float32)
-
-bev_image_float = np.zeros((BEV_HEIGHT, BEV_WIDTH, 3), dtype=np.float32)
-blend_weights = np.zeros((BEV_HEIGHT, BEV_WIDTH), dtype=np.float32)
-
-camera_maps = {}  # Dictionary to store data for LUTs
-
-print("\nProcessing cameras for 3D Bowl texture mapping:")
-for cam in cameras:
-    ext_path = os.path.join(extrinsic_dir, f"extrinsic_{cam}.npz")
-    img_path = os.path.join(images_dir, f"{cam}.png")
-
-    if not os.path.exists(ext_path) or not os.path.exists(img_path):
-        print(f"  [Skip] {cam} (Missing data files)")
-        continue
-
-    with np.load(ext_path) as edata:
-        rvec = edata["rvec"]
-        tvec = edata["tvec"]
-
-    img = cv2.imread(img_path)
-    img_h, img_w = img.shape[:2]
-    print(f"  [Procesing] {cam}: Projecting pure 3D Bowl logic...")
-
-    # 1. Transform World to Camera coordinate to cull points behind the lens
-    R, _ = cv2.Rodrigues(rvec)
-    pts_3d_squeezed = pts_3d.reshape(-1, 3).T
-    pts_cam = R @ pts_3d_squeezed + tvec
-    z_cam = pts_cam[2, :].reshape(BEV_HEIGHT, BEV_WIDTH)
-
-    # 2. Project 3D points onto the camera's 2D image plane using K and D
-    pts_2d, _ = cv2.fisheye.projectPoints(pts_3d, rvec, tvec, K, D)
-    pts_2d = pts_2d.reshape(BEV_HEIGHT, BEV_WIDTH, 2)
-
-    map_x = pts_2d[..., 0].astype(np.float32)
-    map_y = pts_2d[..., 1].astype(np.float32)
-
-    # 3. Pull colors from original images based on mapping for the static preview
-    warped = cv2.remap(
-        img,
-        map_x,
-        map_y,
-        cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0),
-    )
-
-    # 4. Generate Spatial Blend Weighting Mask
-    z_mask = z_cam > 0
-    valid_x = (map_x >= 0) & (map_x < img_w - 1)
-    valid_y = (map_y >= 0) & (map_y < img_h - 1)
-
-    # PARAMETER: Adjust this to let the camera cover a wider angle (less masking at the edges)
-    # > 1.0 pushes the mask outward (less masking, wider angle)
-    # < 1.0 pulls the mask inward (more masking, narrower angle)
-    mask_radius_scale = config.MASK_RADIUS_SCALE  
-    
-    max_radius = (np.min([img_w, img_h]) / 2.0) * mask_radius_scale
-    radial_dist = np.sqrt((map_x - img_w / 2.0) ** 2 + (map_y - img_h / 2.0) ** 2) / max_radius
-    
-    # PARAMETER: We can add an exponent to adjust the feather curve (e.g., 2.0 for softer edges)
-    weight = np.clip(1.0 - (radial_dist ** 2), 0.0, 1.0)
-
-    valid_mask = z_mask & valid_x & valid_y
-
-    weight = weight * valid_mask.astype(np.float32)
-
-    # 5. Accumulate colors
-    for c in range(3):
-        bev_image_float[..., c] += warped[..., c].astype(np.float32) * weight
-    blend_weights += weight
-
-    # Store parameters for LUT generation
-    camera_maps[cam] = {"map_x": map_x, "map_y": map_y, "weight": weight}
-
-print("\nFinalizing stitching overlap logic...")
-valid_pixels = blend_weights > 0
-for c in range(3):
-    bev_image_float[..., c][valid_pixels] /= blend_weights[valid_pixels]
-
-bev_image = np.clip(bev_image_float, 0, 255).astype(np.uint8)
-
-print("\nGenerating and saving optimized LUTs for Real-Time 3D Texture rendering...")
-# Pre-divide the weights here so the real-time render loop avoids floating point division
-safe_blend_weights = np.maximum(blend_weights, 1e-6)
-
-for cam, maps in camera_maps.items():
-    norm_weight = maps["weight"] / safe_blend_weights
-    norm_weight[maps["weight"] == 0] = 0.0
-
-    lut_path = os.path.join(luts_dir, f"lut_bowl_{cam}.npz")
-    np.savez_compressed(
-        lut_path, map_x=maps["map_x"], map_y=maps["map_y"], weight=norm_weight
-    )
-    print(f"  Saved 3D Bowl LUT -> {lut_path}")
-
-# Central Car Icon
-if config.DRAW_CAR_MASK:
-    car_top = int(BEV_HEIGHT / 2 - (CAR_LENGTH / 2.0) * PIXELS_PER_METER)
-    car_bot = int(BEV_HEIGHT / 2 + (CAR_LENGTH / 2.0) * PIXELS_PER_METER)
-    car_left = int(BEV_WIDTH / 2 - (CAR_WIDTH / 2.0) * PIXELS_PER_METER)
-    car_right = int(BEV_WIDTH / 2 + (CAR_WIDTH / 2.0) * PIXELS_PER_METER)
-
-    cv2.rectangle(bev_image, (car_left, car_top), (car_right, car_bot), (30, 30, 30), -1)
-    cv2.rectangle(bev_image, (car_left, car_top), (car_right, car_bot), (255, 255, 255), 3)
-    cv2.putText(
-        bev_image,
-        "FRONT",
-        (int(BEV_WIDTH / 2 - 40), car_top + 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (255, 255, 255),
-        2,
-    )
-
-output_path = os.path.join(output_dir, "bowl_texture.png")
-cv2.imwrite(output_path, bev_image)
-print(
-    f"\nSUCCESS: Stunning 3D Bowl Texture successfully rendered and mapped to {output_path}"
+from svm.photometric import (
+    apply_gain_compensation,
+    blend_multiband,
+    hard_seam_weights,
+    solve_gain_compensation,
 )
+from svm.projection import (
+    build_camera_lut,
+    draw_car_overlay,
+    normalize_lut_weights,
+)
+
+
+def stitch_bowl(
+    data_dir: str | None = None,
+    blend_mode: str | None = None,
+    mask_mode: str | None = None,
+    gain_comp: bool = False,
+    gain_comp_per_channel: bool = False,
+    prefer_eval_images: bool = True,
+    debug: bool = False,
+) -> str:
+    paths = ProjectPaths.default(data_dir)
+    os.makedirs(paths.bowl_dir, exist_ok=True)
+    os.makedirs(paths.bowl_luts_dir, exist_ok=True)
+    if debug:
+        os.makedirs(paths.bowl_debug_dir, exist_ok=True)
+
+    K, D = load_intrinsics(paths.intrinsic_params_npz)
+    images_dir = paths.resolve_stitch_images_dir(prefer_eval=prefer_eval_images)
+    active_blend = blend_mode or config.BLEND_MODE
+    active_mask = mask_mode or config.MASK_MODE
+    lut_blend_mode = "radial" if active_blend in ("hard_seam", "multiband") else active_blend
+
+    X, Y = make_bev_grid(config.BEV_WIDTH, config.BEV_HEIGHT, config.X_RANGE, config.Y_RANGE)
+    Z = bowl_z(
+        X,
+        Y,
+        flat_rect_x=config.BOWL_FLAT_RECT_X,
+        flat_rect_y=config.BOWL_FLAT_RECT_Y,
+        flat_margin=config.BOWL_FLAT_MARGIN,
+        steepness=config.BOWL_STEEPNESS,
+    )
+    pts_3d = np.stack((X, Y, Z), axis=-1)
+
+    raw_luts = {}
+    frames = {}
+    warped_frames = {}
+    valid_masks = {}
+
+    print(f"Stitching 3D bowl ({active_mask} mask, {active_blend} blend) from {images_dir}...")
+    for cam in config.CAMERA_NAMES:
+        ext_path = paths.extrinsic_npz(cam)
+        img_path = os.path.join(images_dir, f"{cam}.png")
+        if not os.path.exists(ext_path) or not os.path.exists(img_path):
+            print(f"  [Skip] {cam} (missing extrinsic or image)")
+            continue
+
+        rvec, tvec = load_extrinsic(ext_path)
+        img = cv2.imread(img_path)
+        if img is None:
+            print(f"  [Skip] {cam} (failed to read {img_path})")
+            continue
+        img_h, img_w = img.shape[:2]
+
+        lut = build_camera_lut(
+            pts_3d_hw3=pts_3d,
+            K=K,
+            D=D,
+            rvec=rvec,
+            tvec=tvec,
+            img_w=img_w,
+            img_h=img_h,
+            cam_name=cam,
+            mask_radius_scale=config.MASK_RADIUS_SCALE,
+            mask_mode=active_mask,
+            blend_mode=lut_blend_mode,
+            seam_feather_deg=config.SEAM_FEATHER_DEG,
+        )
+        warped = cv2.remap(
+            img,
+            lut["map_x"],
+            lut["map_y"],
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
+
+        raw_luts[cam] = lut
+        frames[cam] = img
+        warped_frames[cam] = warped
+        valid_masks[cam] = lut["valid_mask"]
+        print(f"  [Processing] {cam}: {int(np.count_nonzero(lut['valid_mask']))} valid pixels")
+
+        if debug:
+            cv2.imwrite(os.path.join(paths.bowl_debug_dir, f"{cam}_project_bowl.png"), warped)
+            cv2.imwrite(
+                os.path.join(paths.bowl_debug_dir, f"{cam}_weight.png"),
+                (lut["weight"] * 255).astype(np.uint8),
+            )
+
+    if not raw_luts:
+        raise RuntimeError("No cameras were processed; cannot build 3D bowl texture.")
+
+    gains = None
+    if gain_comp:
+        gains = solve_gain_compensation(
+            warped_frames,
+            valid_masks,
+            cameras=list(raw_luts.keys()),
+            per_channel=gain_comp_per_channel,
+        )
+        mode_lbl = "per-channel BGR" if gain_comp_per_channel else "scalar luminance"
+        print(f"Applied photometric gain compensation ({mode_lbl}):")
+        for cam, g in gains.items():
+            warped_frames[cam] = apply_gain_compensation(warped_frames[cam], g)
+            print(f"  {cam}: gain={[round(float(v), 4) for v in g]}")
+
+    if active_blend == "hard_seam":
+        raw_w = {c: l["weight"] for c, l in raw_luts.items()}
+        hard_w = hard_seam_weights(raw_w, cameras=list(raw_luts.keys()))
+        norm_luts = {c: {**l, "weight": hard_w[c]} for c, l in raw_luts.items()}
+    else:
+        norm_luts = normalize_lut_weights(raw_luts)
+
+    for cam, lut in norm_luts.items():
+        lut_path = os.path.join(paths.bowl_luts_dir, f"lut_bowl_{cam}.npz")
+        save_lut(
+            lut_path,
+            map_x=lut["map_x"],
+            map_y=lut["map_y"],
+            weight=lut["weight"],
+            valid_mask=lut["valid_mask"],
+            image_size=tuple(int(v) for v in lut["image_size"]),
+        )
+        print(f"  Saved LUT -> {lut_path}")
+
+    if active_blend == "multiband":
+        raw_w = {c: l["weight"] for c, l in raw_luts.items()}
+        bowl_tex = blend_multiband(
+            warped_frames,
+            raw_w,
+            cameras=list(raw_luts.keys()),
+            levels=5,
+            valid_masks=valid_masks,
+        )
+    else:
+        acc = np.zeros((config.BEV_HEIGHT, config.BEV_WIDTH, 3), dtype=np.float32)
+        for cam, lut in norm_luts.items():
+            acc += warped_frames[cam].astype(np.float32) * lut["weight"][..., np.newaxis]
+        bowl_tex = np.clip(acc, 0.0, 255.0).astype(np.uint8)
+    if config.DRAW_CAR_MASK:
+        bowl_tex = draw_car_overlay(
+            bowl_tex, config.CAR_LENGTH, config.CAR_WIDTH, config.PIXELS_PER_METER
+        )
+
+    cv2.imwrite(paths.bowl_texture_path, bowl_tex)
+    save_json(
+        os.path.join(paths.bowl_dir, "meta.json"),
+        {
+            "bev_width": config.BEV_WIDTH,
+            "bev_height": config.BEV_HEIGHT,
+            "x_range": list(config.X_RANGE),
+            "y_range": list(config.Y_RANGE),
+            "pixels_per_meter": config.PIXELS_PER_METER,
+            "bowl_max_radius": config.BOWL_MAX_RADIUS,
+            "bowl_flat_rect_x": config.BOWL_FLAT_RECT_X,
+            "bowl_flat_rect_y": config.BOWL_FLAT_RECT_Y,
+            "bowl_flat_margin": config.BOWL_FLAT_MARGIN,
+            "bowl_steepness": config.BOWL_STEEPNESS,
+            "mask_mode": active_mask,
+            "blend_mode": active_blend,
+            "gain_comp": gain_comp,
+            "gains": {c: g.tolist() for c, g in gains.items()} if gains else None,
+            "cameras": list(norm_luts.keys()),
+        },
+    )
+    print(f"Saved 3D bowl texture -> {paths.bowl_texture_path}")
+    return paths.bowl_texture_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Stitch 3D bowl texture and generate LUTs.")
+    parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument(
+        "--blend-mode",
+        choices=("radial", "seam_feather", "hard_seam", "multiband"),
+        default=None,
+    )
+    parser.add_argument("--mask-mode", choices=("elliptical", "circular"), default=None)
+    parser.add_argument("--gain-comp", action="store_true", help="Enable exposure gain compensation")
+    parser.add_argument(
+        "--gain-comp-per-channel",
+        action="store_true",
+        help="Solve independent BGR channel gains (implies --gain-comp)",
+    )
+    parser.add_argument("--debug", action="store_true", help="Write per-camera debug visualizations")
+    args = parser.parse_args(argv)
+    stitch_bowl(
+        data_dir=args.data_dir,
+        blend_mode=args.blend_mode,
+        mask_mode=args.mask_mode,
+        gain_comp=args.gain_comp or args.gain_comp_per_channel,
+        gain_comp_per_channel=args.gain_comp_per_channel,
+        debug=args.debug,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

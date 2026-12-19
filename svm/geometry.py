@@ -1,0 +1,234 @@
+"""Vehicle coordinate geometry, 3D bowl surface, and calibration pad definitions.
+
+All functions use a right-handed ground-plane vehicle frame with ISO 8855 axis
+directions: +X Forward, +Y Left, +Z Up, origin (0, 0, 0) at vehicle center on
+the ground plane (Z = 0).
+
+Note: Formal ISO 8855 defines the vehicle origin at the rear-axle midpoint (or
+a manufacturer datum). Here we intentionally place the origin at the geometric
+center of the vehicle footprint for symmetry across the 4 surround cameras.
+"""
+
+from __future__ import annotations
+
+from typing import Tuple
+
+import numpy as np
+
+
+def make_bev_grid(
+    bev_width: int,
+    bev_height: int,
+    x_range: Tuple[float, float],
+    y_range: Tuple[float, float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Generate pixel-center world (X, Y) grids of shape (bev_height, bev_width).
+
+    Row 0 corresponds to +X_max (front/top of BEV image), and column 0
+    corresponds to +Y_max (left of BEV image).
+    """
+    x_step = (x_range[1] - x_range[0]) / float(bev_height)
+    y_step = (y_range[1] - y_range[0]) / float(bev_width)
+    xs = x_range[1] - (np.arange(bev_height, dtype=np.float64) + 0.5) * x_step
+    ys = y_range[1] - (np.arange(bev_width, dtype=np.float64) + 0.5) * y_step
+    Y, X = np.meshgrid(ys, xs)
+    return X, Y
+
+
+def world_xy_to_gl_uv(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    x_range: Tuple[float, float],
+    y_range: Tuple[float, float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map vehicle world (X, Y) coordinates to OpenGL/OBJ texture (u, v) coordinates.
+
+    Matches the pixel-center convention of ``make_bev_grid`` when uploaded with
+    OpenGL bottom-left origin (i.e. NumPy image flipped vertically via flipud):
+    - u = 0 at Y = y_range[1] (left edge), u = 1 at Y = y_range[0] (right edge)
+    - v = 0 at X = x_range[0] (bottom/rear), v = 1 at X = x_range[1] (top/front)
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    u = (y_range[1] - y_arr) / (y_range[1] - y_range[0])
+    v = (x_arr - x_range[0]) / (x_range[1] - x_range[0])
+    return u, v
+
+
+def bowl_z(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+) -> np.ndarray:
+    """Evaluate the shared C^1 rounded-rectangle 3D bowl height Z(x, y).
+
+    Inside the Minkowski-sum rounded rectangle
+        dx = max(|x| - flat_rect_x, 0)
+        dy = max(|y| - flat_rect_y, 0)
+        r  = sqrt(dx^2 + dy^2) <= flat_margin
+    the surface stays strictly flat at Z = 0 to prevent parallax ghosting on
+    the ground plane around the car. Outside, it curves parabolically upward:
+        Z = steepness * (r - flat_margin)^2
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    dx = np.maximum(np.abs(x_arr) - flat_rect_x, 0.0)
+    dy = np.maximum(np.abs(y_arr) - flat_rect_y, 0.0)
+    r = np.sqrt(dx * dx + dy * dy)
+    excess = np.maximum(r - flat_margin, 0.0)
+    return steepness * excess * excess
+
+
+def bowl_gradient(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return exact analytical partial derivatives (dz/dx, dz/dy) of ``bowl_z``."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    dx = np.maximum(np.abs(x_arr) - flat_rect_x, 0.0)
+    dy = np.maximum(np.abs(y_arr) - flat_rect_y, 0.0)
+    r = np.sqrt(dx * dx + dy * dy)
+
+    dz_dr = np.where(r > flat_margin, 2.0 * steepness * (r - flat_margin), 0.0)
+    safe_r = np.where(r > 1e-12, r, 1.0)
+    dz_dx = np.where(r > 1e-12, dz_dr * (dx / safe_r) * np.sign(x_arr), 0.0)
+    dz_dy = np.where(r > 1e-12, dz_dr * (dy / safe_r) * np.sign(y_arr), 0.0)
+    return dz_dx, dz_dy
+
+
+def bowl_normals(
+    x: np.ndarray | float,
+    y: np.ndarray | float,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+) -> np.ndarray:
+    """Return upward-pointing unit surface normals of shape (..., 3) for ``bowl_z``."""
+    dz_dx, dz_dy = bowl_gradient(x, y, flat_rect_x, flat_rect_y, flat_margin, steepness)
+    nx = -dz_dx
+    ny = -dz_dy
+    nz = np.ones_like(nx)
+    norm = np.sqrt(nx * nx + ny * ny + nz * nz)
+    return np.stack((nx / norm, ny / norm, nz / norm), axis=-1)
+
+
+def build_bowl_mesh(
+    max_radius: float,
+    num_rings: int,
+    num_slices: int,
+    flat_rect_x: float,
+    flat_rect_y: float,
+    flat_margin: float,
+    steepness: float,
+    x_range: Tuple[float, float],
+    y_range: Tuple[float, float],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate a polar-clipped 3D bowl mesh whose Z(x, y) exactly matches ``stitching_bowl``.
+
+    Returns:
+        vertices: (V, 3) float64 XYZ in vehicle frame
+        uvs:      (V, 2) float64 OpenGL UVs aligned with ``make_bev_grid``
+        normals:  (V, 3) float64 analytical upward unit normals
+        faces:    (F, 3) int32 triangle indices with CCW (+Z) outward winding
+    """
+    xs = [0.0]
+    ys = [0.0]
+
+    for r_idx in range(1, num_rings + 1):
+        radius = (r_idx / float(num_rings)) * max_radius
+        for s_idx in range(num_slices):
+            theta = (s_idx / float(num_slices)) * 2.0 * np.pi
+            xs.append(radius * np.cos(theta))
+            ys.append(radius * np.sin(theta))
+
+    x_arr = np.asarray(xs, dtype=np.float64)
+    y_arr = np.asarray(ys, dtype=np.float64)
+    z_arr = bowl_z(x_arr, y_arr, flat_rect_x, flat_rect_y, flat_margin, steepness)
+
+    vertices = np.stack((x_arr, y_arr, z_arr), axis=-1)
+    u_arr, v_arr = world_xy_to_gl_uv(x_arr, y_arr, x_range, y_range)
+    uvs = np.stack((u_arr, v_arr), axis=-1)
+    normals = bowl_normals(x_arr, y_arr, flat_rect_x, flat_rect_y, flat_margin, steepness)
+
+    faces = []
+    # Center fan: (origin, ring1[s], ring1[s+1]) has +Z normal via right-hand rule
+    for s_idx in range(num_slices):
+        v0 = 0
+        v1 = 1 + s_idx
+        v2 = 1 + ((s_idx + 1) % num_slices)
+        faces.append((v0, v1, v2))
+
+    # Concentric ring quads split into CCW (+Z) triangles
+    for r_idx in range(1, num_rings):
+        ring_start = 1 + (r_idx - 1) * num_slices
+        next_ring_start = 1 + r_idx * num_slices
+        for s_idx in range(num_slices):
+            next_s = (s_idx + 1) % num_slices
+            bl = ring_start + s_idx
+            br = ring_start + next_s
+            tl = next_ring_start + s_idx
+            tr = next_ring_start + next_s
+            # (tl - bl) x (br - bl) = r_hat x theta_hat = +Z
+            faces.append((bl, tl, br))
+            # (tl - br) x (tr - br) = (r_hat - theta_hat) x r_hat = +Z
+            faces.append((br, tl, tr))
+
+    return vertices, uvs, normals, np.asarray(faces, dtype=np.int32)
+
+
+def get_pad_3d_points(
+    center_x: float,
+    center_y: float,
+    cam_name: str,
+    pattern_w: int,
+    pattern_h: int,
+    square_size: float,
+) -> Tuple[np.ndarray, Tuple[int, int]]:
+    """Compute world 3D inner-corner coordinates (Z = 0) for a ground calibration pad.
+
+    Parametric for any (pattern_w, pattern_h) and square_size.
+    Corners are ordered row-major from the top-left of the corresponding camera's
+    canonical image view.
+    """
+    half_w = (pattern_w - 1) / 2.0
+    half_h = (pattern_h - 1) / 2.0
+
+    # Grid indices: i runs top->bottom (0..pattern_h-1), j runs left->right (0..pattern_w-1)
+    ii, jj = np.meshgrid(
+        np.arange(pattern_h, dtype=np.float64),
+        np.arange(pattern_w, dtype=np.float64),
+        indexing="ij",
+    )
+    objp = np.zeros((pattern_h * pattern_w, 3), dtype=np.float32)
+
+    if cam_name == "Cam_Front":
+        # Image top -> +X, image left -> +Y
+        x = (center_x + half_h * square_size) - ii * square_size
+        y = (center_y + half_w * square_size) - jj * square_size
+    elif cam_name == "Cam_Back":
+        # Image top -> -X, image left -> -Y
+        x = (center_x - half_h * square_size) + ii * square_size
+        y = (center_y - half_w * square_size) + jj * square_size
+    elif cam_name == "Cam_Right":
+        # Image top -> -Y, image left -> +X
+        x = (center_x + half_w * square_size) - jj * square_size
+        y = (center_y - half_h * square_size) + ii * square_size
+    elif cam_name == "Cam_Left":
+        # Image top -> +Y, image left -> -X
+        x = (center_x - half_w * square_size) + jj * square_size
+        y = (center_y + half_h * square_size) - ii * square_size
+    else:
+        raise ValueError(f"Unsupported camera name: {cam_name}")
+
+    objp[:, 0] = x.ravel()
+    objp[:, 1] = y.ravel()
+    return objp, (pattern_w, pattern_h)

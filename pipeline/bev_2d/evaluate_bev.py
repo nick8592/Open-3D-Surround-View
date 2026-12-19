@@ -1,170 +1,164 @@
-"""
-Module: evaluate_bev.py
+"""Evaluate photometric and structural alignment in BEV camera overlap regions.
 
-This module provides functionality related to evaluate bev.
+Reports MAE, RMSE, P95, PSNR, SSIM (Wang et al., 2004), and Sobel gradient
+correlation per corner pair, plus a warning if per-camera object visibility
+differs (e.g. hidden calibration pads in synthetic renders).
 """
 
+from __future__ import annotations
+
+import argparse
 import os
 import sys
 
 import cv2
 import numpy as np
 
-base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
-
-if base_dir not in sys.path:
-    sys.path.append(base_dir)
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 import config
+from svm.geometry import make_bev_grid
+from svm.io import ProjectPaths, load_extrinsic, load_intrinsics, save_json
+from svm.metrics import compute_overlap_metrics
+from svm.projection import project_world_to_camera
 
-PIXELS_PER_METER = config.PIXELS_PER_METER
-BEV_WIDTH = config.BEV_WIDTH
-BEV_HEIGHT = config.BEV_HEIGHT
-X_RANGE = config.X_RANGE
-Y_RANGE = config.Y_RANGE
-CAR_LENGTH = config.CAR_LENGTH
-CAR_WIDTH = config.CAR_WIDTH
-intrinsic_params_path = os.path.join(
-    base_dir, "data/calibration/intrinsic/params/intrinsic_params.npz"
-)
-extrinsic_dir = os.path.join(base_dir, "data/calibration/extrinsic/params")
-images_dir = os.path.join(base_dir, "data/calibration/extrinsic/images")
-debug_dir = os.path.join(base_dir, "data/bev_2d/debug")
-os.makedirs(debug_dir, exist_ok=True)
-
-# Load intrinsics
-if not os.path.exists(intrinsic_params_path):
-    print(f"Error: Intrinsic parameters not found at {intrinsic_params_path}")
-    sys.exit(1)
-
-with np.load(intrinsic_params_path) as data:
-    K = data["K"]
-    D = data["D"]
-
-cameras = ["Cam_Front", "Cam_Left", "Cam_Back", "Cam_Right"]
-print("Initializing 3D spatial mapping grid for Evaluation...")
-u, v = np.meshgrid(np.arange(BEV_WIDTH), np.arange(BEV_HEIGHT))
-X = X_RANGE[1] - (v / PIXELS_PER_METER)
-Y = Y_RANGE[1] - (u / PIXELS_PER_METER)
-Z = np.zeros_like(X)
-pts_3d = np.stack((X, Y, Z), axis=-1).reshape(-1, 1, 3).astype(np.float32)
-
-camera_data = {}
-
-for cam in cameras:
-    ext_path = os.path.join(extrinsic_dir, f"extrinsic_{cam}.npz")
-    img_path = os.path.join(images_dir, f"{cam}.png")
-
-    with np.load(ext_path) as edata:
-        rvec = edata["rvec"]
-        tvec = edata["tvec"]
-
-    img = cv2.imread(img_path)
-    img_h, img_w = img.shape[:2]
-
-    R, _ = cv2.Rodrigues(rvec)
-    pts_cam = R @ pts_3d.reshape(-1, 3).T + tvec
-    z_cam = pts_cam[2, :].reshape(BEV_HEIGHT, BEV_WIDTH)
-
-    pts_2d, _ = cv2.fisheye.projectPoints(pts_3d, rvec, tvec, K, D)
-    pts_2d = pts_2d.reshape(BEV_HEIGHT, BEV_WIDTH, 2)
-    map_x = pts_2d[..., 0].astype(np.float32)
-    map_y = pts_2d[..., 1].astype(np.float32)
-
-    warped = cv2.remap(
-        img,
-        map_x,
-        map_y,
-        cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0),
-    )
-    # Convert to grayscale to remove color dependence from alignment metrics
-    warped_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-
-    # Absolute strict valid mask (must be physical, in-sensor)
-    valid_mask = (
-        (z_cam > 0)
-        & (map_x >= 0)
-        & (map_x < img_w - 1)
-        & (map_y >= 0)
-        & (map_y < img_h - 1)
-    )
-
-    camera_data[cam] = {
-        "warped_gray": warped_gray,
-        "warped_color": warped,
-        "mask": valid_mask,
-    }
-
-# Overlap evaluation pairs
-pairs = [
+OVERLAP_PAIRS = (
     ("Cam_Front", "Cam_Left"),
     ("Cam_Front", "Cam_Right"),
     ("Cam_Back", "Cam_Left"),
     ("Cam_Back", "Cam_Right"),
-]
+)
 
-print("\n" + "=" * 50)
-print("Evaluating Overlap Alignment (Photometric Error)")
-print("=" * 50)
 
-# Create a master heat map to show where errors are happening
-heat_map = np.zeros((BEV_HEIGHT, BEV_WIDTH), dtype=np.float32)
+def evaluate_bev(data_dir: str | None = None, prefer_eval_images: bool = True) -> dict:
+    paths = ProjectPaths.default(data_dir)
+    os.makedirs(paths.bev_debug_dir, exist_ok=True)
 
-all_maes = []
+    K, D = load_intrinsics(paths.intrinsic_params_npz)
+    images_dir = paths.resolve_stitch_images_dir(prefer_eval=prefer_eval_images)
+    using_eval = images_dir == paths.extrinsic_eval_images_dir
 
-for cam_a, cam_b in pairs:
-    data_a = camera_data[cam_a]
-    data_b = camera_data[cam_b]
+    X, Y = make_bev_grid(config.BEV_WIDTH, config.BEV_HEIGHT, config.X_RANGE, config.Y_RANGE)
+    Z = np.zeros_like(X)
+    pts_3d = np.stack((X, Y, Z), axis=-1)
 
-    # Find identical physical pixels seen by BOTH cameras
-    overlap_mask = data_a["mask"] & data_b["mask"]
-    num_overlapping_pixels = np.sum(overlap_mask)
+    camera_data = {}
+    for cam in config.CAMERA_NAMES:
+        ext_path = paths.extrinsic_npz(cam)
+        img_path = os.path.join(images_dir, f"{cam}.png")
+        if not os.path.exists(ext_path) or not os.path.exists(img_path):
+            continue
+        rvec, tvec = load_extrinsic(ext_path)
+        img = cv2.imread(img_path)
+        if img is None:
+            continue
+        img_h, img_w = img.shape[:2]
+        map_x, map_y, valid_mask = project_world_to_camera(pts_3d, K, D, rvec, tvec, img_w, img_h)
+        warped = cv2.remap(
+            img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+        )
+        gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        camera_data[cam] = {
+            "gray": gray,
+            "mask": valid_mask,
+        }
 
-    if num_overlapping_pixels == 0:
-        print(f"[{cam_a} & {cam_b}]: No overlap detected!")
-        continue
+    print("=" * 80)
+    print(f"BEV Overlap Alignment Evaluation (source: {images_dir})")
+    print("=" * 80)
+    if not using_eval:
+        print(
+            "Note: Using standard extrinsic capture images. If per-camera pad "
+            "visibility differs (see capture_extrinsic.py), overlap MAE will be "
+            "inflated by missing-object mismatches rather than calibration error."
+        )
 
-    img_a_vals = data_a["warped_gray"][overlap_mask].astype(np.float32)
-    img_b_vals = data_b["warped_gray"][overlap_mask].astype(np.float32)
+    heat_map = np.zeros((config.BEV_HEIGHT, config.BEV_WIDTH), dtype=np.float32)
+    total_overlap = np.zeros((config.BEV_HEIGHT, config.BEV_WIDTH), dtype=bool)
+    pair_reports = {}
+    all_maes = []
+    all_ssims = []
 
-    # Calculate Absolute Pixel Intensity Difference (0 to 255)
-    abs_diff = np.abs(img_a_vals - img_b_vals)
+    for cam_a, cam_b in OVERLAP_PAIRS:
+        if cam_a not in camera_data or cam_b not in camera_data:
+            continue
+        a, b = camera_data[cam_a], camera_data[cam_b]
+        overlap = a["mask"] & b["mask"]
+        metrics = compute_overlap_metrics(a["gray"], b["gray"], overlap, erode_px=1)
+        n_px = int(metrics["overlap_pixels"] or 0)
+        if n_px == 0:
+            print(f"  [{cam_a} | {cam_b}] No overlap detected")
+            continue
 
-    # Fill heatmap for visualization
-    # We overlay all intersection diffs onto a single map
-    diff_image = np.zeros((BEV_HEIGHT, BEV_WIDTH), dtype=np.float32)
-    diff_image[overlap_mask] = abs_diff
-    heat_map = np.maximum(heat_map, diff_image)
+        diff_map = np.zeros_like(heat_map)
+        diff_map[overlap] = np.abs(a["gray"][overlap] - b["gray"][overlap])
+        heat_map = np.maximum(heat_map, diff_map)
+        total_overlap |= overlap
 
-    # Metrics
-    mae = np.mean(abs_diff)  # Mean Absolute Error
-    rmse = np.sqrt(np.mean(abs_diff**2))  # Root Mean Squared Error
+        mae = float(metrics["mae_255"])
+        rmse = float(metrics["rmse_255"])
+        p95 = float(metrics["p95_abs_diff"])
+        psnr = metrics["psnr_db"]
+        ssim_val = metrics["ssim"]
+        grad_corr = metrics["gradient_corr"]
 
-    all_maes.append(mae)
+        all_maes.append(mae)
+        if ssim_val is not None:
+            all_ssims.append(float(ssim_val))
+        pair_reports[f"{cam_a}__{cam_b}"] = metrics
 
+        psnr_s = "  inf" if psnr is None else f"{psnr:5.2f}"
+        ssim_s = "  n/a" if ssim_val is None else f"{ssim_val:.3f}"
+        gc_s = "   n/a" if grad_corr is None else f"{grad_corr:+.3f}"
+        print(
+            f"  {cam_a: <9} | {cam_b: <9} ({n_px:>6} px) "
+            f"MAE={mae:6.2f}  RMSE={rmse:6.2f}  P95={p95:6.2f}  "
+            f"PSNR={psnr_s}dB  SSIM={ssim_s}  GradCorr={gc_s}"
+        )
+
+    overall_mae = float(np.mean(all_maes)) if all_maes else float("nan")
+    overall_ssim = float(np.mean(all_ssims)) if all_ssims else float("nan")
+    print("-" * 80)
     print(
-        f"Overlap: {cam_a: <9} | {cam_b: <9} ({num_overlapping_pixels: >6} px) -> MAE: {mae:.2f}/255.0, RMSE: {rmse:.2f}"
+        f"Overall mean MAE: {overall_mae:.2f}/255.0 | "
+        f"mean SSIM: {overall_ssim:.4f}"
     )
+    print("-" * 80)
 
-overall_mae = np.mean(all_maes)
-print("-" * 50)
-print(f"OVERALL MEAN ABSOLUTE ERROR: {overall_mae:.2f}/255.0")
-print("-" * 50)
+    heat_color = cv2.applyColorMap(np.clip(heat_map, 0, 255).astype(np.uint8), cv2.COLORMAP_JET)
+    heat_color[~total_overlap] = (0, 0, 0)
+    heatmap_path = os.path.join(paths.bev_debug_dir, "evaluation_error_heatmap.png")
+    cv2.imwrite(heatmap_path, heat_color)
 
-# Save heatmap visualization
-# Normalize 0-255 map linearly
-heat_map_display = np.clip(heat_map, 0, 255).astype(np.uint8)
+    report = {
+        "images_dir": images_dir,
+        "using_eval_images": using_eval,
+        "overall_mae_255": None if np.isnan(overall_mae) else overall_mae,
+        "overall_ssim": None if np.isnan(overall_ssim) else overall_ssim,
+        "pairs": pair_reports,
+        "heatmap_path": heatmap_path,
+    }
+    report_path = os.path.join(paths.bev_debug_dir, "evaluation_metrics.json")
+    save_json(report_path, report)
+    print(f"Saved heatmap -> {heatmap_path}")
+    print(f"Saved metrics -> {report_path}")
+    return report
 
-# Colorize it (Blue = 0 Error, Red = High Error)
-heat_map_color = cv2.applyColorMap(heat_map_display, cv2.COLORMAP_JET)
-# Mask it so only the actual overlapping boundaries show up
-total_overlap_mask = np.zeros((BEV_HEIGHT, BEV_WIDTH), dtype=bool)
-for cam_a, cam_b in pairs:
-    total_overlap_mask |= camera_data[cam_a]["mask"] & camera_data[cam_b]["mask"]
 
-heat_map_color[~total_overlap_mask] = (0, 0, 0)  # Black out non-overlaps
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate BEV photometric overlap alignment.")
+    parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    parser.add_argument(
+        "--no-prefer-eval",
+        action="store_true",
+        help="Force using standard extrinsic/images even if images_eval/ exists",
+    )
+    args = parser.parse_args(argv)
+    evaluate_bev(data_dir=args.data_dir, prefer_eval_images=not args.no_prefer_eval)
+    return 0
 
-cv2.imwrite(os.path.join(debug_dir, "evaluation_error_heatmap.png"), heat_map_color)
-print(f"Visual Error Heatmap saved to: data/bev_2d/debug/evaluation_error_heatmap.png")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

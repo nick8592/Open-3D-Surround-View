@@ -1,34 +1,78 @@
-# SVM Stitching & Look-Up Tables (LUT)
+# 2. 2D Bird's-Eye View (BEV) Mapping, Blending & Photometry
 
-## 1. The Bird's-Eye View Geometry (Z=0 Plane)
-The fundamental concept of any Surround-View Monitor is the **Ground Plane Assumption**. Since the driver wants to see the surrounding parking space (the ground), the system mathematically creates a flat virtual grid exactly at `Z=0` in the ISO 8855 World Coordinate System.
+This document covers the reverse-projection geometry, pixel-center conventions, multi-camera blending strategies, photometric gain compensation, and Look-Up Table (LUT) runtime optimization implemented in [`svm/geometry.py`](../svm/geometry.py), [`svm/projection.py`](../svm/projection.py), and [`svm/photometric.py`](../svm/photometric.py).
 
-In `stitching_bev.py`, we define a virtual camera looking straight down at this 2D grid covering a 10m x 10m physical area (X: -5m to +5m, Y: -5m to +5m). Because we assume the ground is flat (`Z=0`), any object that is physically *taller* than the ground (like a wall, a pole, or another car bumper) will mathematically stretch outward radially from the cameras.
+---
 
-## 2. Reverse Projection (World-to-Image Mapping)
-A common mistake in SVM design is looping over the camera's image pixels and trying to guess where they land on the ground. Because fisheye lenses bend heavily, this "Forward Mapping" approach creates holes and broken pixels in the final image.
+## 2.1 Ground-Plane Assumption & Reverse Projection Mapping
 
-Instead, we use **Reverse Projection Mapping**:
-1. We iterate over every single virtual 3D point on the BEV ground plane grid (`X, Y, Z=0`).
-2. We feed that physical 3D point into the inverse rotation (`rvec`) and inverse translation (`tvec`) math.
-3. We calculate exactly which `x` and `y` pixel on the physical camera's image sensor would be looking at that specific patch of dirt.
-4. We record that specific `x, y` mapping instruction.
+For a 2D Bird's-Eye View covering $X \in [X_{\min}, X_{\max}]$ and $Y \in [Y_{\min}, Y_{\max}]$ at resolution $W \times H$, we construct a virtual ground plane at $Z = 0$.
 
-## 3. Stitching and Alpha Weight Blending
-The Front Camera and Left Camera will both see the same physical corner of the car (e.g., coordinates `X=3.0, Y=3.0`).
-If we simply cut the image in half diagonally (a Hard Seam), slight calibration errors or lighting differences would look jarring and ugly.
+Instead of *forward-mapping* camera pixels to the ground (which causes holes and aliasing), we perform **reverse projection**:
 
-Instead, we apply **Radial Alpha Blending**:
-Every mapped pixel calculates its physical distance from the camera's optical center. As a pixel gets further away from the lens center towards the fisheye edge, its "weight" (alpha opacity) drops smoothly from 1.0 (100% opaque) down to 0.0 (fully transparent).
-When the Front and Left cameras overlap at `(X=3.0, Y=3.0)`, the renderer seamlessly averages their colors together in a gradient transition, hiding the seam.
+1. Generate pixel-center world coordinates $(X_{r,c}, Y_{r,c}, 0)$ via `svm.geometry.make_bev_grid`:
+   $$X_{r} = X_{\max} - (r + 0.5)\frac{X_{\max} - X_{\min}}{H}, \qquad Y_{c} = Y_{\max} - (c + 0.5)\frac{Y_{\max} - Y_{\min}}{W}$$
+   Row $0$ corresponds to $+X_{\max}$ (front / top of image), and column $0$ corresponds to $+Y_{\max}$ (left of image). This preserves exact origin symmetry: $X[r, c] = -X[H-1-r, c]$ and $Y[r, c] = -Y[r, W-1-c]$.
+2. Project each 3D grid point through each camera's $(\mathbf{K}, \mathbf{D}, \mathbf{r}_k, \mathbf{t}_k)$ onto raw fisheye pixel coordinates $(u_k, v_k)$ using `cv2.fisheye.projectPoints`.
+3. Mark a pixel valid if and only if:
+   $$Z_{c,k} > 0 \quad\wedge\quad 0 \le u_k \le W_{\text{cam}} - 1 \quad\wedge\quad 0 \le v_k \le H_{\text{cam}} - 1 \quad\wedge\quad \text{finite}(u_k, v_k)$$
+   Invalid entries are stored explicitly as `(-1.0, -1.0)` with `valid_mask = False`.
 
-## 4. Hardware Optimization (Look-Up Tables)
-Calculating complex 3D trigonometry (sine, cosine, equidistant polynomial geometry) for 1 million pixels (1000x1000 BEV surface) 4 times over (4 cameras) is computationally too expensive for a real-time 60FPS dashboard ECU to run every frame.
+### Pixel-Center Alignment with OpenGL UVs
+When uploading textures with OpenGL's bottom-left origin (NumPy array flipped vertically via `flipud`), `svm.geometry.world_xy_to_gl_uv` maps:
+$$u_{\text{gl}} = \frac{Y_{\max} - Y}{Y_{\max} - Y_{\min}}, \qquad v_{\text{gl}} = \frac{X - X_{\min}}{X_{\max} - X_{\min}}$$
+This guarantees exact half-texel alignment: pixel $(r=0, c=0)$ lands at $(u_{\text{gl}}, v_{\text{gl}}) = (0.5/W, 1 - 0.5/H)$.
 
-### The Physics Export:
-Because the cameras are physically bolted to extreme metal chassis mounts, their `rvec`, `tvec`, `K`, and `D` parameters **never change** while driving. Therefore, the reverse-mapping projections never change either.
+---
 
-In `stitching_bev.py`, after we calculate exactly which pixel belongs to which patch of dirt, and after we calculate exactly what the overlapping blending weights are, we save those final instructions into highly compressed binary arrays called **Look-Up Tables (LUTs)** (`lut_Cam_Front.npz`).
+## 2.2 Blending Modes & Weight Normalization
 
-### The Real-Time Loop:
-In `render_bev.py`, the real-time simulation completely bypasses the 3D physics engine. It loads the LUT into RAM (or VRAM on a GPU). Then, 60 times a second, it simply runs a 2D memory swap: "LUT says BEV pixel 500,500 needs color from Camera pixel 753,891 at 45% opacity." It instantly pulls the colors mapping the entire 360-degree image in mere milliseconds using `cv2.remap()`.
+Each valid pixel receives a pre-normalized weight $w_k(r, c)$, normalized across cameras so $\sum_k \tilde{w}_k(r, c) = 1$ at every observed pixel. Four strategies are available via `--blend-mode`:
+
+| Mode | Definition | Research / Visual Trade-off |
+|---|---|---|
+| `hard_seam` | Winner-take-all $\arg\max_k w_k$ | Sharpest edges, zero ghosting, but exposes exposure/alignment seams starkly. Ideal baseline. |
+| `radial` | Elliptical/circular quadratic falloff $\max(0, 1 - d^2)$ | Very smooth exposure transitions, slightly broader ghosting zone on elevated 3D objects. |
+| `seam_feather` | Angular smoothstep band $\pm\Delta\theta$ around 45° diagonals | Restricts blending to narrow diagonal corridors, reducing ghosting while staying LUT-friendly. |
+| `multiband` | 5-level Laplacian pyramid (Burt & Adelson, 1983) | Blends low frequencies broadly and high frequencies sharply, suppressing both seam lines and ghosting. |
+
+### Elliptical vs. Circular Masking
+For sensors with non-square pixel aspect ratios ($f_x \neq f_y$, such as the bundled 1920×1536 sample where $f_x/f_y = 1.25$), `mask_mode="elliptical"` normalizes $x$ and $y$ independently by $(W_{\text{cam}}/2)\cdot s$ and $(H_{\text{cam}}/2)\cdot s$, avoiding premature cropping of valid horizontal FOV pixels.
+
+### Masked Multi-Band Laplacian Blending
+For `blend_mode="multiband"`, `svm.photometric.blend_multiband`:
+1. Fills out-of-footprint regions per camera via normalized Gaussian push to prevent dark borders bleeding inward across pyramid scales.
+2. Builds a Gaussian pyramid for each camera's Voronoi partition mask and a Laplacian pyramid for each camera's filled warped image.
+3. Combines and normalizes every band independently, reconstructs coarse-to-fine, and zeros pixels outside the union of valid masks.
+
+---
+
+## 2.3 Photometric Gain & White-Balance Compensation
+
+Real surround cameras run independent auto-exposure (AE) and auto-white-balance (AWB) loops. Following Brown & Lowe (2007), `svm.photometric.solve_gain_compensation` estimates per-camera multiplicative gains $\{g_i\}$ minimizing pairwise overlap mismatch with an anchor regularizer toward $g_i = 1$:
+
+$$
+\min_{\mathbf{g}} \sum_{i < j} \frac{1}{|\Omega_{ij}|} \sum_{p \in \Omega_{ij}} \bigl(g_i I_i(p) - g_j I_j(p)\bigr)^2 + \lambda \sum_{i=1}^{N} (g_i - 1)^2
+$$
+
+Here $I_i(p) \in [0, 1]$ is either scalar mean luminance (`--gain-comp`) or each BGR channel independently (`--gain-comp-per-channel`). Dividing each pairwise term by $|\Omega_{ij}|$ balances corner pairs evenly. This forms a small $N \times N$ symmetric positive-definite linear system ($4 \times 4$ for 4 cameras) solved directly via `np.linalg.solve`, then mean-normalized and clamped to `[0.5, 2.0]`.
+
+---
+
+## 2.4 Real-Time Look-Up Table (LUT) Optimization
+
+Because camera intrinsics and chassis mounts are fixed at calibration time, projecting $1000 \times 1000$ grid points across 4 cameras is performed **once offline**. Each camera's compressed archive (`lut_*.npz`) stores:
+
+- `map_x`, `map_y`: `float32` source pixel coordinates
+- `weight`: `float32` pre-normalized blend weights
+- `valid_mask`: `uint8` boolean validity mask
+- `image_size`: `int32[2]` source camera `(W, H)`
+
+At runtime, `render_bev.py` skips all 3D geometry and executes four `cv2.remap` lookups plus a fused weighted accumulation (~60 FPS in Python/OpenCV on Apple M1 Pro).
+
+---
+
+## References
+- Brown & Lowe (2007), *IJCV* — Regularized least-squares gain compensation
+- Burt & Adelson (1983), *ACM TOG* — Multi-resolution Laplacian pyramid blending
+- Liu, Lin & Chen (2008), *LNCS* — Automotive BEV monitoring

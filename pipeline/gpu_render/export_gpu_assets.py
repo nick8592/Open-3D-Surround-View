@@ -1,67 +1,131 @@
-import cv2
-import numpy as np
+"""Export 3D bowl LUTs and blend weights as binary float32 textures for OpenGL.
+
+Improvements over the original exporter:
+- Reads camera dimensions dynamically from LUT metadata or source images (no
+  hardcoded 1920x1536).
+- Uses texel-center UV normalization: u = (map_x + 0.5) / W, v = (map_y + 0.5) / H.
+- Marks invalid / zero-weight texels cleanly as UV = (-1.0, -1.0) so shaders
+  never sample arbitrary out-of-bounds or behind-the-camera coordinates.
+- Writes structured ``meta.json`` (plus legacy ``meta.txt``).
+"""
+
+from __future__ import annotations
+
+import argparse
 import os
 import sys
 
-# Script to transform generated 3D LUT arrays and alpha masks into GPU-friendly textures (like raw binary floats)
+import cv2
+import numpy as np
 
-# Assuming fisheye source resolution. In production, read this dynamically from calibration or config
-FISHEYE_WIDTH = 1920.0
-FISHEYE_HEIGHT = 1536.0
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
-def main():
-    print("Exporting assets for GPU renderer...")
-    luts_dir = os.path.join("data", "bowl_3d", "luts")
-    output_dir = os.path.join("data", "gpu_assets")
-    os.makedirs(output_dir, exist_ok=True)
+from svm.io import ProjectPaths, load_lut, save_json
 
-    cameras = ['Front', 'Back', 'Left', 'Right']
+GPU_CAMERA_ORDER = (
+    ("Front", "Cam_Front"),
+    ("Back", "Cam_Back"),
+    ("Left", "Cam_Left"),
+    ("Right", "Cam_Right"),
+)
+
+
+def _infer_camera_size(
+    lut: dict, images_dir: str, cam_full: str
+) -> tuple[int, int]:
+    if "image_size" in lut:
+        w, h = int(lut["image_size"][0]), int(lut["image_size"][1])
+        return w, h
+    for ext in (".png", ".jpg", ".jpeg"):
+        candidate = os.path.join(images_dir, f"{cam_full}{ext}")
+        if os.path.exists(candidate):
+            img = cv2.imread(candidate)
+            if img is not None:
+                return int(img.shape[1]), int(img.shape[0])
+    raise FileNotFoundError(
+        f"Cannot determine resolution for {cam_full}: LUT lacks image_size and no image found in {images_dir}"
+    )
+
+
+def export_gpu_assets(data_dir: str | None = None, prefer_eval_images: bool = True) -> dict:
+    paths = ProjectPaths.default(data_dir)
+    os.makedirs(paths.gpu_assets_dir, exist_ok=True)
+    images_dir = paths.resolve_stitch_images_dir(prefer_eval=prefer_eval_images)
+
     weights = []
+    camera_sizes = {}
+    lut_shape = None
 
-    for cam in cameras:
-        npz_path = os.path.join(luts_dir, f"lut_bowl_Cam_{cam}.npz")
-        
+    print(f"Exporting GPU binary assets -> {paths.gpu_assets_dir}")
+    for short_name, full_name in GPU_CAMERA_ORDER:
+        npz_path = os.path.join(paths.bowl_luts_dir, f"lut_bowl_{full_name}.npz")
         if not os.path.exists(npz_path):
-            print(f"Error: Could not find {npz_path}! Did you run the CPU stitching pipeline first?")
-            return
+            raise FileNotFoundError(
+                f"Missing LUT {npz_path}. Run stitching_bowl.py first."
+            )
 
-        print(f"Processing {cam} camera data...")
-        data = np.load(npz_path)
-        map_x = data['map_x']
-        map_y = data['map_y']
-        weight = data['weight']
+        lut = load_lut(npz_path)
+        map_x = lut["map_x"]
+        map_y = lut["map_y"]
+        weight = lut["weight"].astype(np.float32)
+        valid_mask = lut.get("valid_mask", weight > 0.0) & (weight > 0.0)
+        img_w, img_h = _infer_camera_size(lut, images_dir, full_name)
+        camera_sizes[short_name] = [img_w, img_h]
 
-        # 1. Normalize Pixel Coordinates to UV (0.0 - 1.0)
-        uv_u = (map_x / FISHEYE_WIDTH).astype(np.float32)
-        uv_v = (map_y / FISHEYE_HEIGHT).astype(np.float32)
+        if lut_shape is None:
+            lut_shape = map_x.shape
+        elif map_x.shape != lut_shape:
+            raise ValueError(f"Mismatched LUT shape for {full_name}: {map_x.shape} != {lut_shape}")
 
-        # Build a 2-channel Float32 image (RG16F or RG32F)
-        lut_texture = np.dstack((uv_u, uv_v))
-        
-        # Save as raw binary for C++/OpenGL to read directly via glBufferData or glTexImage2D
-        out_lut = os.path.join(output_dir, f"lut_{cam}.bin")
-        lut_texture.tofile(out_lut)
+        # Texel-center UV normalization matching OpenGL GL_LINEAR sampling
+        uv_u = np.where(valid_mask, (map_x + 0.5) / float(img_w), -1.0).astype(np.float32)
+        uv_v = np.where(valid_mask, (map_y + 0.5) / float(img_h), -1.0).astype(np.float32)
+        uv_u = np.where(valid_mask, np.clip(uv_u, 0.0, 1.0), -1.0).astype(np.float32)
+        uv_v = np.where(valid_mask, np.clip(uv_v, 0.0, 1.0), -1.0).astype(np.float32)
 
-        weights.append(weight.astype(np.float32))
+        lut_bin = np.dstack((uv_u, uv_v))
+        out_lut = os.path.join(paths.gpu_assets_dir, f"lut_{short_name}.bin")
+        lut_bin.tofile(out_lut)
 
-    # 2. Combine weights into an RGBA texture for the blend mask
-    print("Combining alpha masks into RGBA blend texture...")
-    blend_mask = np.dstack((
-        weights[0], # R = Front
-        weights[1], # G = Back
-        weights[2], # B = Left
-        weights[3]  # A = Right
-    ))
-    
-    out_blend = os.path.join(output_dir, "blend_mask.bin")
+        clean_weight = np.where(valid_mask, weight, 0.0).astype(np.float32)
+        weights.append(clean_weight)
+        print(f"  {short_name:5s}: {img_w}x{img_h} -> {out_lut}")
+
+    blend_mask = np.dstack(weights)  # R=Front, G=Back, B=Left, A=Right
+    out_blend = os.path.join(paths.gpu_assets_dir, "blend_mask.bin")
     blend_mask.tofile(out_blend)
 
-    # Save meta info (like resolution) to help the C++/Python GPU renderer know the shape
-    with open(os.path.join(output_dir, "meta.txt"), "w") as f:
-        f.write(f"LUT_WIDTH={blend_mask.shape[1]}\n")
-        f.write(f"LUT_HEIGHT={blend_mask.shape[0]}\n")
+    meta = {
+        "lut_width": int(blend_mask.shape[1]),
+        "lut_height": int(blend_mask.shape[0]),
+        "camera_order": [short for short, _ in GPU_CAMERA_ORDER],
+        "camera_names": [full for _, full in GPU_CAMERA_ORDER],
+        "camera_sizes": camera_sizes,
+        "images_dir": images_dir,
+        "texel_center_offset": 0.5,
+        "invalid_uv_sentinel": -1.0,
+    }
+    save_json(paths.gpu_meta_json, meta)
 
-    print(f"Done! GPU binary assets saved to {output_dir}")
+    # Legacy plain-text meta file kept for C++/external consumers
+    with open(paths.gpu_meta_txt, "w", encoding="utf-8") as f:
+        f.write(f"LUT_WIDTH={meta['lut_width']}\n")
+        f.write(f"LUT_HEIGHT={meta['lut_height']}\n")
+
+    print(f"Saved blend mask -> {out_blend}")
+    print(f"Saved metadata   -> {paths.gpu_meta_json}")
+    return meta
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Export binary LUT assets for OpenGL rendering.")
+    parser.add_argument("--data-dir", default=None, help="Root data directory (default: ./data)")
+    args = parser.parse_args(argv)
+    export_gpu_assets(data_dir=args.data_dir)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

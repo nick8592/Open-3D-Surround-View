@@ -1,0 +1,6 @@
+# Development, testing, and Blender IDE typing dependencies
+-r requirements.txt
+pytest>=8.0.0
+black>=23.0.0
+isort>=5.0.0
+fake-bpy-module-3.6
